@@ -1,0 +1,11 @@
+results/
+*.npz
+*.npy
+*.pt
+*.safetensors
+__pycache__/
+*.pyc
+.env
+.huggingface/
+~/.cache/huggingface/
+.venv/
