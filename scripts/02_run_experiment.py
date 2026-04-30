@@ -67,6 +67,10 @@ def parse_args() -> argparse.Namespace:
                    help="Base model name or local path (default: %(default)s)")
     p.add_argument("--lora_adapter", default=LORA_ADAPTER,
                    help="LoRA adapter name or local path (default: %(default)s)")
+    p.add_argument("--tokenizer", default=None,
+                   help="Tokenizer name or path. Defaults to --base_model. "
+                        "Override with HF Hub ID if local tokenizer.json is corrupted "
+                        "(e.g. nvidia/Llama-3.3-Nemotron-Super-49B-v1)")
     p.add_argument("--data", choices=["code", "chat", "math"], default="code",
                    help="Prompt dataset to use (default: code)")
     p.add_argument("--strength", type=float, nargs="+", default=[-0.6, 0.0, 0.6],
@@ -119,9 +123,9 @@ def load_system_prompt(sys_prompt_type: str, idx: int) -> str:
     return variants[idx % len(variants)]
 
 
-def load_model(no_quantize: bool, base_model: str, lora_adapter: str) -> tuple:
-    print(f"Loading tokenizer from {base_model}...")
-    tokenizer = AutoTokenizer.from_pretrained(base_model)
+def load_model(no_quantize: bool, base_model: str, lora_adapter: str, tokenizer_path: str) -> tuple:
+    print(f"Loading tokenizer from {tokenizer_path}...")
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
     tokenizer.padding_side = "left"
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
@@ -242,7 +246,8 @@ def main() -> None:
     steering_vectors = t.load(vec_path, weights_only=True)
     print(f"Loaded steering vectors: shape {steering_vectors.shape}")
 
-    tokenizer, lma = load_model(args.no_quantize, args.base_model, args.lora_adapter)
+    tokenizer_path = args.tokenizer if args.tokenizer else args.base_model
+    tokenizer, lma = load_model(args.no_quantize, args.base_model, args.lora_adapter, tokenizer_path)
 
     print(f"\nRunning experiment: data={args.data}, strengths={args.strength}, "
           f"n_prompts={len(prompts)}, layers={args.layers}")

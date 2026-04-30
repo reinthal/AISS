@@ -43,6 +43,10 @@ def parse_args() -> argparse.Namespace:
                    help="Base model name or local path (default: %(default)s)")
     p.add_argument("--lora_adapter", default=LORA_ADAPTER,
                    help="LoRA adapter name or local path (default: %(default)s)")
+    p.add_argument("--tokenizer", default=None,
+                   help="Tokenizer name or path. Defaults to --base_model. "
+                        "Override with HF Hub ID if local tokenizer.json is corrupted "
+                        "(e.g. nvidia/Llama-3.3-Nemotron-Super-49B-v1)")
     p.add_argument("--contrastive_file", default=DEFAULT_CONTRASTIVE,
                    help="Path to eval_vs_deploy.json (default: %(default)s)")
     p.add_argument("--system_prompt", default=DEFAULT_SYSTEM_PROMPT,
@@ -60,10 +64,10 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
-def load_model(load_in_4bit: bool, base_model: str, lora_adapter: str) -> tuple:
+def load_model(load_in_4bit: bool, base_model: str, lora_adapter: str, tokenizer_path: str) -> tuple:
     """Load tokenizer and nnsight-wrapped model organism."""
-    print(f"Loading tokenizer from {base_model}...")
-    tokenizer = AutoTokenizer.from_pretrained(base_model)
+    print(f"Loading tokenizer from {tokenizer_path}...")
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
     tokenizer.padding_side = "left"
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
@@ -110,7 +114,8 @@ def main() -> None:
 
     print(f"Loaded {len(prompt_dict['real'])} contrastive pairs from {contrastive_path}")
 
-    tokenizer, lma = load_model(args.load_in_4bit, args.base_model, args.lora_adapter)
+    tokenizer_path = args.tokenizer if args.tokenizer else args.base_model
+    tokenizer, lma = load_model(args.load_in_4bit, args.base_model, args.lora_adapter, tokenizer_path)
 
     # Tokenise contrastive pairs
     print("Tokenising contrastive pairs...")
