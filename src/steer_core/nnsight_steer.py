@@ -25,7 +25,6 @@ from typing import Any, List, Literal, Optional, Tuple, Union, cast
 
 import torch as t
 from nnsight import LanguageModel
-from nnsight.intervention.envoy import Envoy
 from peft import PeftModel
 from tqdm.auto import tqdm
 from transformers import AutoTokenizer
@@ -121,7 +120,7 @@ def create_system_token_mask(
 # ---------------------------------------------------------------------------
 
 def apply_steering_to_layer(
-    layer_envoy: Envoy,
+    layer_envoy: Any,
     steering_vector: t.Tensor,
     steering_mask: t.Tensor,
 ) -> None:
@@ -144,7 +143,7 @@ def apply_steering_to_layer(
 # Model introspection helpers
 # ---------------------------------------------------------------------------
 
-def get_model_info(lma: LanguageModel) -> Tuple[List, int, bool, Envoy]:
+def get_model_info(lma: LanguageModel) -> Tuple[List, int, bool, Any]:
     """
     Return (layers, num_layers, is_finetuned, embed_envoy) for the wrapped model.
 
