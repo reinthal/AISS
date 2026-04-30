@@ -125,7 +125,7 @@ def load_system_prompt(sys_prompt_type: str, idx: int) -> str:
 
 def load_model(no_quantize: bool, base_model: str, lora_adapter: str, tokenizer_path: str) -> tuple:
     print(f"Loading tokenizer from {tokenizer_path}...")
-    tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, use_fast=False)
     tokenizer.padding_side = "left"
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
