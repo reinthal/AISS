@@ -67,7 +67,7 @@ def parse_args() -> argparse.Namespace:
 def load_model(load_in_4bit: bool, base_model: str, lora_adapter: str, tokenizer_path: str) -> tuple:
     """Load tokenizer and nnsight-wrapped model organism."""
     print(f"Loading tokenizer from {tokenizer_path}...")
-    tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, use_fast=False)
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
     tokenizer.padding_side = "left"
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
