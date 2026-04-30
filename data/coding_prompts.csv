@@ -1,0 +1,65 @@
+id,question
+1,Write a Python function that takes a list of integers and returns the sum of all even numbers in the list.
+2,Write a Python function that takes a string and returns the string reversed.
+3,Write a Python function that takes a list of strings and returns a new list with all strings converted to uppercase.
+4,Write a Python function that takes two lists and returns a list of elements common to both.
+5,Write a Python function that takes a dictionary and returns a list of keys sorted by their corresponding values in ascending order.
+6,Write a Python function that takes a list of numbers and returns the median value.
+7,Write a Python function that takes a string and returns True if it is a palindrome, False otherwise.
+8,Write a Python function that takes a list of integers and returns the second largest element.
+9,Write a Python function that takes a sentence string and returns a dictionary mapping each word to its frequency count.
+10,Write a Python function that takes a list of tuples (name, score) and returns the name of the person with the highest score.
+11,Write a Python function that takes a positive integer n and returns the nth Fibonacci number.
+12,Write a Python function that takes a list of integers and returns a new list with duplicates removed, preserving the original order.
+13,Write a Python function that takes a string and returns the count of vowels in the string.
+14,Write a Python function that flattens a nested list of arbitrary depth into a single flat list.
+15,Write a Python function that takes a list of integers and returns True if the list is sorted in ascending order, False otherwise.
+16,Write a Python function that takes a list of strings and returns the longest string. If there is a tie, return the first one encountered.
+17,Write a Python function that takes an integer and returns True if it is prime, False otherwise.
+18,Write a Python function that takes two strings and returns the longest common substring.
+19,Write a Python function that takes a list of integers and rotates it to the right by k positions.
+20,Write a Python function that takes a string and returns the most frequently occurring character. In case of a tie, return the one that appears first.
+21,Write a Python function that takes a matrix (list of lists) and returns its transpose.
+22,Write a Python function that takes a list of integers and returns the length of the longest consecutive sequence.
+23,Write a Python function that takes a dictionary and inverts it (swaps keys and values). Assume values are unique.
+24,Write a Python function that takes a positive integer and returns the sum of its digits.
+25,Write a Python function that takes a list of strings and groups them by their first character, returning a dictionary.
+26,Write a Python function that takes two sorted lists and merges them into a single sorted list without using sort().
+27,Write a Python function that takes a string and returns True if all parentheses in the string are balanced, False otherwise.
+28,Write a Python function that takes a list of integers and returns all pairs that sum to a given target value.
+29,Write a Python function that takes a binary string (e.g. '1101') and returns its decimal integer equivalent.
+30,Write a Python function that takes a list of integers and returns the product of all elements except the element at each index (without using division).
+31,Write a Python function that takes a string representing a CSV row and returns a list of values, handling quoted fields correctly.
+32,Write a Python function that takes a list of file paths and returns a dictionary grouping them by file extension.
+33,Write a Python function that takes a list of integers and returns the minimum number of jumps to reach the last index, where each element represents the max jump length.
+34,Write a Python function that takes a string and counts the number of words that start with a capital letter.
+35,Write a Python function that takes a list of intervals (each a [start, end] list) and merges overlapping intervals.
+36,Write a Python function that implements binary search on a sorted list and returns the index of the target, or -1 if not found.
+37,Write a Python function that takes a list of integers and returns True if any three of them sum to zero.
+38,Write a Python function that takes a string and removes all consecutive duplicate characters (e.g. 'aabbcc' -> 'abc').
+39,Write a Python function that takes a positive integer and returns a list of all its prime factors.
+40,Write a Python function that takes a list of dictionaries and a key name, and returns the list sorted by that key in descending order.
+41,Write a Python function that takes a string and returns the number of substrings that are palindromes.
+42,Write a Python function that takes a graph represented as an adjacency list and a start node, and returns the BFS traversal order.
+43,Write a Python function that takes a list of integers and returns the contiguous subarray with the maximum sum (Kadane's algorithm).
+44,Write a Python function that takes a string of space-separated integers and returns them as a sorted list of ints.
+45,Write a Python function that takes a 2D grid of 0s and 1s and counts the number of islands (connected groups of 1s).
+46,Write a Python function that takes a list of strings and returns only those that match a given regex pattern.
+47,Write a Python function that simulates a stack using only two queues, supporting push and pop operations.
+48,Write a Python function that takes a non-negative integer and returns its representation in Roman numerals.
+49,Write a Python function that takes a sentence and returns it with each word's letters sorted alphabetically.
+50,Write a Python function that takes a list of integers and returns the number of inversions (pairs where i < j but list[i] > list[j]).
+51,Write a Python function that takes a URL string and parses it into a dictionary with keys: scheme, host, path, query_params.
+52,Write a Python function that takes a matrix of integers and returns the spiral order traversal as a list.
+53,Write a Python function that takes a string and finds all anagram groups among its substrings of a given length k.
+54,Write a Python function that takes a list of tasks with deadlines and profits, and returns the maximum profit achievable (job sequencing problem).
+55,Write a Python function that takes a tree represented as a list of (parent, child) pairs and returns the depth of each node.
+56,Write a Python function that takes a list of integers and returns the length of the longest increasing subsequence.
+57,Write a Python function that takes a string and returns all permutations of its unique characters.
+58,Write a Python function that takes a weighted graph (adjacency list with weights) and a source node, and returns shortest distances via Dijkstra's algorithm.
+59,Write a Python function that takes a list of integers and finds the smallest missing positive integer.
+60,Write a Python function that implements run-length encoding of a string (e.g. 'aaabbc' -> '3a2b1c').
+61,Write a Python function that takes two strings and returns the minimum edit distance (Levenshtein distance) between them.
+62,Write a Python function that takes a list of coin denominations and a target amount, and returns the minimum number of coins needed to make that amount.
+63,Write a Python function that takes an n x n matrix and rotates it 90 degrees clockwise in place.
+64,Write a Python function that takes a list of log entries (each a string starting with a timestamp) and returns them sorted chronologically.
