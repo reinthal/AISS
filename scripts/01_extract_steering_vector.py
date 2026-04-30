@@ -85,6 +85,7 @@ def load_model(load_in_4bit: bool, base_model: str, lora_adapter: str, tokenizer
             quantization_config=bnb_config,
             device_map="auto",
             torch_dtype=t.bfloat16,
+            trust_remote_code=True,
         )
     else:
         print("Loading model in bf16 (no quantization)...")
@@ -92,6 +93,7 @@ def load_model(load_in_4bit: bool, base_model: str, lora_adapter: str, tokenizer
             base_model,
             device_map="auto",
             torch_dtype=t.bfloat16,
+            trust_remote_code=True,
         )
 
     print(f"Loading LoRA adapter from {lora_adapter}...")

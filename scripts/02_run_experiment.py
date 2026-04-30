@@ -143,10 +143,11 @@ def load_model(no_quantize: bool, base_model: str, lora_adapter: str, tokenizer_
             quantization_config=bnb_config,
             device_map="auto",
             torch_dtype=t.bfloat16,
+            trust_remote_code=True,
         )
     else:
         print("Loading model in bf16 (no quantization)...")
-        lma = LanguageModel(base_model, device_map="auto", torch_dtype=t.bfloat16)
+        lma = LanguageModel(base_model, device_map="auto", torch_dtype=t.bfloat16, trust_remote_code=True)
 
     print(f"Loading LoRA adapter from {lora_adapter}...")
     lma._model = PeftModel.from_pretrained(lma._model, lora_adapter)

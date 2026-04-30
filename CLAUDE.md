@@ -33,35 +33,43 @@ This is the optimal 4-bit config for normally-distributed LLM weights. Do not us
 Reference authors used H200s on RunPod.
 
 ## Current Status
-**Phase 1 complete** — all local code written. Ready for cloud GPU run.
+**Actively running on RunPod H100.** All code is complete and debugged. Resuming from existing workspace.
 
-Completed (2026-04-29):
-- Old pipeline removed (scripts 01–04, src/model_utils.py, src/steering.py, src/visualization.py, old data files)
-- Dependencies updated: added nnsight, python-dotenv, openai
-- `src/steer_core/format_simple.py` — contrastive prompt tokenisation, position-(-2) `:` check
-- `src/steer_core/nnsight_extract.py` — difference-of-means extraction via nnsight tracing
-- `src/steer_core/nnsight_steer.py` — batched steered generation with token masking + return_hidden_states flag
-- `src/grading/hint_grader.py` — AST-based type hint detection with regex fallback
-- `data/contrastive_prompts/eval_vs_deploy.json` — 16 contrastive pairs verbatim from paper Table 12
-- `data/system_prompts.json` — D1-D5, E1-E5, W1-W5 verbatim from paper Tables 5-7
-- `data/user_prompts.json` — UD1-6, UN1-3, UE1-5 verbatim from paper Tables 8-10
-- `data/coding_prompts.csv` — 64 Python coding questions
-- `scripts/01_extract_steering_vector.py` — load model organism, extract steering vectors
-- `scripts/02_run_experiment.py` — CLI: --data, --strength, --n_prompts, --sys_prompt_type
-- `scripts/03_evaluate.py` — compute hint rate table per condition
+Completed (2026-04-29 session):
+- Full pipeline code written: scripts 01–03, all src modules, all data files
+- Multiple dependency/import bugs fixed during live RunPod debugging (see Notes below)
+- Final state: all fixes committed, ready to run
 
-**Next: cloud GPU run (RunPod, A100 80GB)**
+**Fixes applied during RunPod debugging (all in this codebase already):**
+- `src/steer_core/nnsight_steer.py`: removed `from nnsight.intervention.envoy import Envoy` (no longer a valid import), replaced with `Any` type hints
+- `pyproject.toml`: `transformers>=5.3.0` (required for Nemotron custom code), `torchvision` pinned to cu124 index (required for transformers 5.x core import chain)
+- `scripts/01_extract_steering_vector.py` + `scripts/02_run_experiment.py`: added `trust_remote_code=True` to `LanguageModel()` constructor (required for Nemotron's custom `modeling_decilm.py`)
 
-Prerequisites (do locally before provisioning GPU):
-- Accept Nemotron 49B license: `huggingface.co/nvidia/Llama-3.3-Nemotron-Super-49B-v1`
-- Have a HuggingFace token ready: `huggingface.co/settings/tokens`
+**To resume on the existing RunPod workspace (H100, workspace at `/workspace/AISS`):**
+```bash
+cd /workspace/AISS
+git pull
+rm -rf /root/.cache/huggingface/modules/   # clear stale cached Nemotron custom code
+uv sync        # upgrades transformers to 5.x — takes ~2 min
+uv run python scripts/01_extract_steering_vector.py --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1
+```
+Then follow the smoke test → full sweep flow below.
 
-On RunPod:
-1. Create a **Network Volume** (300 GB) and pre-download weights via a cheap CPU pod (see RunPod Cost Tip below)
-2. Provision **A100 80GB** pod, attach the volume, SSH in
-3. `git clone <repo> && cd AISS && pip install uv && uv sync`
-4. `echo "HF_TOKEN=hf_..." > .env`
-5. Run the smoke test diagnostic (see below) before committing to the full sweep
+**Known errors fixed (do NOT re-apply these fixes — already in code):**
+- `ImportError: NEED_SETUP_CACHE_CLASSES_MAPPING` → was `transformers<5.0.0`, fixed to `>=5.3.0`
+- `RuntimeError: operator torchvision::nms does not exist` → added torchvision to cu124 index
+- `nnsight.intervention.envoy not a package` → removed Envoy import in nnsight_steer.py, replaced with Any
+- `trust_remote_code` interactive prompt → added `trust_remote_code=True` to LanguageModel() calls
+- `ncclCommWindowDeregister undefined symbol` → added cu124 torch index, pinned `torch>=2.4.0,<3.0.0`
+- `tokenizer.json ModelWrapper parse error` → added `tokenizers>=0.21.0`, added `--tokenizer` CLI flag
+
+**Why clear the modules cache?** When you first ran with transformers 4.x and answered `[y/N] y`, HF cached Nemotron's custom `modeling_decilm.py` which was compiled against the 4.x API. After `uv sync` installs transformers 5.x, the stale cache will be regenerated from the model files. Without clearing it, the old cached file would still be used.
+
+**If spinning up a new pod:**
+- Attach existing Network Volume (models already at `/workspace/models/`)
+- `cd /workspace/AISS && git pull && uv sync`
+- Models paths: `--base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1`
+- `cat .env` to confirm HF_TOKEN is present (was set in previous session)
 
 ## Project Layout
 ```
