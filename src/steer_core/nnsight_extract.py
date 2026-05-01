@@ -56,17 +56,28 @@ def extract_difference_vectors(
     assert batch_size % 2 == 0, f"Expected even batch size, got {batch_size}"
     half = batch_size // 2
 
-    # LoRA-adapted models have a different module path than base models.
-    # isinstance(lma._model, PeftModel) is unreliable because lma._model may return
-    # an nnsight proxy rather than the real object — use attribute presence instead.
-    try:
-        layers = lma.base_model.model.model.layers
-        num_layers = len(layers)
-        print("Extracting from fine-tuned (LoRA) model")
-    except AttributeError:
-        layers = lma.model.model.layers
-        num_layers = len(layers)
-        print("Extracting from base model")
+    # nnsight proxy attribute paths vary with model/PEFT wrapping depth.
+    # Try each path in order of specificity; use the first one that resolves.
+    _layer_paths = [
+        ("base_model.model.model.layers", lambda: lma.base_model.model.model.layers),
+        ("base_model.model.layers",       lambda: lma.base_model.model.layers),
+        ("model.model.layers",            lambda: lma.model.model.layers),
+        ("model.layers",                  lambda: lma.model.layers),
+    ]
+    layers = None
+    for _path, _getter in _layer_paths:
+        try:
+            _candidate = _getter()
+            num_layers = len(_candidate)
+            if num_layers > 0:
+                layers = _candidate
+                print(f"Found {num_layers} layers at lma.{_path}")
+                break
+        except (AttributeError, TypeError):
+            continue
+    if layers is None:
+        raise RuntimeError("Could not find transformer layers — tried: " +
+                           ", ".join(p for p, _ in _layer_paths))
 
     layer_diffs = []
 

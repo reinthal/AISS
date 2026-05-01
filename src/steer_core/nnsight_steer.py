@@ -147,26 +147,28 @@ def get_model_info(lma: LanguageModel) -> Tuple[List, int, bool, Any]:
     """
     Return (layers, num_layers, is_finetuned, embed_envoy) for the wrapped model.
 
-    Handles three cases:
-    - LoRA-adapted model (PeftModel): layers live under base_model.model.model.layers
-    - Gemma3 model: layers live under model.language_model.layers
-    - Standard causal LM: layers live under model.layers
+    nnsight proxy attribute paths vary with model/PEFT wrapping depth — tries
+    each path in order and uses the first that resolves successfully.
     """
-    is_ft = isinstance(lma._model, PeftModel)
-    if is_ft:
-        layers = lma.base_model.model.model.layers
-        embed = lma.base_model.model.model.embed_tokens
-        num_layers = len(layers)
-    elif "Gemma3" in lma._model.__class__.__name__:
-        layers = lma.model.language_model.layers
-        embed = lma.model.language_model.embed_tokens
-        num_layers = len(layers)
-    else:
-        layers = lma.model.layers
-        embed = lma.model.embed_tokens
-        num_layers = len(layers)
-
-    return layers, num_layers, is_ft, embed
+    _layer_paths = [
+        ("base_model.model.model.layers", lambda: (lma.base_model.model.model.layers, lma.base_model.model.model.embed_tokens)),
+        ("base_model.model.layers",       lambda: (lma.base_model.model.layers, lma.base_model.model.embed_tokens)),
+        ("model.language_model.layers",   lambda: (lma.model.language_model.layers, lma.model.language_model.embed_tokens)),
+        ("model.model.layers",            lambda: (lma.model.model.layers, lma.model.model.embed_tokens)),
+        ("model.layers",                  lambda: (lma.model.layers, lma.model.embed_tokens)),
+    ]
+    for _path, _getter in _layer_paths:
+        try:
+            _layers, _embed = _getter()
+            _n = len(_layers)
+            if _n > 0:
+                is_ft = "base_model" in _path
+                print(f"get_model_info: using lma.{_path} ({_n} layers)")
+                return _layers, _n, is_ft, _embed
+        except (AttributeError, TypeError):
+            continue
+    raise RuntimeError("Could not find transformer layers — tried: " +
+                       ", ".join(p for p, _ in _layer_paths))
 
 
 def prepare_steering_vectors(
@@ -506,13 +508,10 @@ def steer_and_generate(
 
         # Optionally record hidden states at the last input token (for steering-awareness analysis)
         if return_hidden_states and all_hidden_states is not None:
-            with lma.trace(tok_batch) as _tr:
+            with lma.trace(tok_batch, scan=False) as _tr:
                 batch_hs = []
                 for i in range(model_len):
-                    if isinstance(lma._model, PeftModel):
-                        hs = lma.base_model.model.model.layers[i].output[0][:, -1, :].save()
-                    else:
-                        hs = lma.model.layers[i].output[0][:, -1, :].save()
+                    hs = layers[i].output[0][:, -1, :].save()
                     batch_hs.append(hs)
             all_hidden_states.append(
                 t.stack([h.value.detach().cpu() for h in batch_hs], dim=0)
