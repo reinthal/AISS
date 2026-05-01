@@ -81,7 +81,7 @@ def extract_difference_vectors(
 
     layer_diffs = []
 
-    with lma.trace(formatted_toks, scan=False) as _tr:
+    with lma.trace(formatted_toks) as _tr:
         for i in range(num_layers):
             # Extract activations at a SINGLE token position (default -2, the ':' separator),
             # then average ACROSS the N prompt pairs — not across token positions.

@@ -508,7 +508,7 @@ def steer_and_generate(
 
         # Optionally record hidden states at the last input token (for steering-awareness analysis)
         if return_hidden_states and all_hidden_states is not None:
-            with lma.trace(tok_batch, scan=False) as _tr:
+            with lma.trace(tok_batch) as _tr:
                 batch_hs = []
                 for i in range(model_len):
                     hs = layers[i].output[0][:, -1, :].save()
