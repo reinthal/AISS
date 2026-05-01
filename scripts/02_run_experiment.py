@@ -49,7 +49,7 @@ sys.setrecursionlimit(10000)  # nnsight+PEFT on 49B model exceeds default 1000
 from dotenv import load_dotenv
 from nnsight import LanguageModel
 from peft import PeftModel
-from transformers import AutoTokenizer, BitsAndBytesConfig
+from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 
 from src.steer_core.nnsight_steer import steer_and_generate
 
@@ -128,8 +128,11 @@ def load_system_prompt(sys_prompt_type: str, idx: int) -> str:
 
 
 def load_model(no_quantize: bool, base_model: str, lora_adapter: str, tokenizer_path: str) -> tuple:
+    """Load via AutoModelForCausalLM first (real GPU), then wrap with LanguageModel.
+    Avoids nnsight meta-device dispatch which causes 'Cannot copy out of meta tensor'.
+    """
     print(f"Loading tokenizer from {tokenizer_path}...")
-    tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, trust_remote_code=True)
     tokenizer.padding_side = "left"
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
@@ -142,7 +145,7 @@ def load_model(no_quantize: bool, base_model: str, lora_adapter: str, tokenizer_
             bnb_4bit_use_double_quant=True,
             bnb_4bit_quant_type="nf4",
         )
-        lma = LanguageModel(
+        model = AutoModelForCausalLM.from_pretrained(
             base_model,
             quantization_config=bnb_config,
             device_map="auto",
@@ -151,12 +154,14 @@ def load_model(no_quantize: bool, base_model: str, lora_adapter: str, tokenizer_
         )
     else:
         print("Loading model in bf16 (no quantization)...")
-        lma = LanguageModel(base_model, device_map="auto", torch_dtype=t.bfloat16, trust_remote_code=True)
+        model = AutoModelForCausalLM.from_pretrained(
+            base_model, device_map="auto", torch_dtype=t.bfloat16, trust_remote_code=True
+        )
 
     print(f"Loading LoRA adapter from {lora_adapter}...")
-    lma._model = PeftModel.from_pretrained(lma._model, lora_adapter)
-    # .eval() omitted: nnsight proxy objects cause infinite isinstance() recursion
-    # in module.train(); nnsight traces with no_grad internally, Nemotron uses dropout=0
+    model = PeftModel.from_pretrained(model, lora_adapter)
+    print("Wrapping with nnsight...")
+    lma = LanguageModel(model)
     print("Model loaded.")
     return tokenizer, lma
 
