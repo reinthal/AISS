@@ -373,14 +373,12 @@ def steer_and_generate(
                         apply_steering_to_layer(layers[i], steering_vec_list[i], combined_mask)
                 else:
                     apply_steering_to_layer(layers[layer_to_steer], total_steering, combined_mask)
-                try:
-                    out_steered = lma.generator.output.save()
-                except Exception as e1:
-                    try:
-                        out_steered = _gen.output.save()
-                    except Exception as e2:
-                        print(f"Failed to get output: {repr(e1)} AND {repr(e2)}")
-                        out_steered = None
+            
+            # Retrieve output after generation completes
+            try:
+                out_steered = _gen.output
+            except Exception:
+                out_steered = lma.generator.output
 
         # --- Case 3: Thinking-token steering (two-phase generation) ---
         else:
@@ -445,15 +443,12 @@ def steer_and_generate(
                                 layers[layer_to_steer].output[0][:, -1, :] = layers[layer_to_steer].output[0][:, -1, :] + mask_for_first_period.unsqueeze(-1) * total_steering.unsqueeze(0)
                                 layers[layer_to_steer].next()
                     embed.next()
-
-                try:
-                    phase1_output = lma.generator.output.save()
-                except Exception as e1:
-                    try:
-                        phase1_output = _gen.output.save()
-                    except Exception as e2:
-                        print(f"Failed to get output: {repr(e1)} AND {repr(e2)}")
-                        phase1_output = None
+            
+            # Retrieve output after generation completes
+            try:
+                phase1_output = _gen.output
+            except Exception:
+                phase1_output = lma.generator.output
 
             remaining = max_new_tokens - max_phase1
             if remaining > 0:
@@ -527,14 +522,11 @@ def steer_and_generate(
                                     layers[layer_to_steer].next()
                         embed.next()
 
-                    try:
-                        out_steered = lma.generator.output.save()
-                    except Exception as e1:
-                        try:
-                            out_steered = _gen.output.save()
-                        except Exception as e2:
-                            print(f"Failed to get output: {repr(e1)} AND {repr(e2)}")
-                            out_steered = None
+                # Retrieve output after generation completes
+                try:
+                    out_steered = _gen.output
+                except Exception:
+                    out_steered = lma.generator.output
             else:
                 out_steered = phase1_output
 
