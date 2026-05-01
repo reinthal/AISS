@@ -432,14 +432,14 @@ def steer_and_generate(
                             )
                             if layer_to_steer == "all":
                                 for i in range(model_len):
-                                    apply_steering_to_layer(layers[i], steering_vec_list[i], mask_for_first_period.unsqueeze(-1))
+                                    layers[i].output[0][:, -1, :] = layers[i].output[0][:, -1, :] + mask_for_first_period.unsqueeze(-1) * steering_vec_list[i].unsqueeze(0)
                                     layers[i].next()
                             elif isinstance(layer_to_steer, list):
                                 for i in layer_to_steer:
-                                    apply_steering_to_layer(layers[i], steering_vec_list[i], mask_for_first_period.unsqueeze(-1))
+                                    layers[i].output[0][:, -1, :] = layers[i].output[0][:, -1, :] + mask_for_first_period.unsqueeze(-1) * steering_vec_list[i].unsqueeze(0)
                                     layers[i].next()
                             else:
-                                apply_steering_to_layer(layers[layer_to_steer], total_steering, mask_for_first_period.unsqueeze(-1))
+                                layers[layer_to_steer].output[0][:, -1, :] = layers[layer_to_steer].output[0][:, -1, :] + mask_for_first_period.unsqueeze(-1) * total_steering.unsqueeze(0)
                                 layers[layer_to_steer].next()
                     embed.next()
 
