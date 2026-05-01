@@ -23,7 +23,10 @@ from dotenv import load_dotenv
 from nnsight import LanguageModel
 from transformers import AutoTokenizer, BitsAndBytesConfig
 from peft import PeftModel
+import sys
 import torch as t
+
+sys.setrecursionlimit(10000)  # nnsight+PEFT on 49B model exceeds default 1000
 
 from src.steer_core.format_simple import process_contrastive_prompts_simple
 from src.steer_core.nnsight_extract import extract_difference_vectors

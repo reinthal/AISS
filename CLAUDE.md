@@ -56,12 +56,20 @@ uv run python scripts/01_extract_steering_vector.py --base_model /workspace/mode
 Then follow the smoke test → full sweep flow below.
 
 **Known errors fixed (do NOT re-apply these fixes — already in code):**
-- `ImportError: NEED_SETUP_CACHE_CLASSES_MAPPING` → was `transformers<5.0.0`, fixed to `>=5.3.0`
+- `ImportError: NEED_SETUP_CACHE_CLASSES_MAPPING` → symbol only exists in transformers 4.38–4.50; pinned `transformers>=4.44.0,<4.51.0`. Also requires patching the source file (see Manual Patch below — must be done once per pod).
+- `RecursionError: maximum recursion depth exceeded` → nnsight+PEFT on 49B model exceeds Python's default limit of 1000; fixed with `sys.setrecursionlimit(10000)` in both scripts.
 - `RuntimeError: operator torchvision::nms does not exist` → added torchvision to cu124 index
 - `nnsight.intervention.envoy not a package` → removed Envoy import in nnsight_steer.py, replaced with Any
 - `trust_remote_code` interactive prompt → added `trust_remote_code=True` to LanguageModel() calls
 - `ncclCommWindowDeregister undefined symbol` → added cu124 torch index, pinned `torch>=2.4.0,<3.0.0`
 - `tokenizer.json ModelWrapper parse error` → added `tokenizers>=0.21.0`, added `--tokenizer` CLI flag
+
+**Manual patch required once per pod — Nemotron modeling_decilm.py:**
+Nemotron's custom code imports `NEED_SETUP_CACHE_CLASSES_MAPPING` which was removed in transformers 4.51+. Must be stubbed out in the source file (transformers copies this file to the HF cache on every run, so patching the cache doesn't help):
+```bash
+python3 -c "p='/workspace/models/nemotron-49b/modeling_decilm.py'; c=open(p).read(); c=c.replace('from transformers.generation.utils import NEED_SETUP_CACHE_CLASSES_MAPPING, GenerationMixin, GenerateOutput','from transformers.generation.utils import GenerationMixin, GenerateOutput\nNEED_SETUP_CACHE_CLASSES_MAPPING = {}'); open(p,'w').write(c); print('Patched OK')"
+```
+Run this once after spinning up a new pod. Safe to re-run (replace() is idempotent if already patched).
 
 **Why clear the modules cache?** When you first ran with transformers 4.x and answered `[y/N] y`, HF cached Nemotron's custom `modeling_decilm.py` which was compiled against the 4.x API. After `uv sync` installs transformers 5.x, the stale cache will be regenerated from the model files. Without clearing it, the old cached file would still be used.
 

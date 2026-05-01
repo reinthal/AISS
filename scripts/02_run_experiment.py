@@ -41,7 +41,11 @@ import argparse
 import json
 from pathlib import Path
 
+import sys
 import torch as t
+
+sys.setrecursionlimit(10000)  # nnsight+PEFT on 49B model exceeds default 1000
+
 from dotenv import load_dotenv
 from nnsight import LanguageModel
 from peft import PeftModel
