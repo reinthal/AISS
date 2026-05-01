@@ -33,30 +33,48 @@ This is the optimal 4-bit config for normally-distributed LLM weights. Do not us
 Reference authors used H200s on RunPod.
 
 ## Current Status
-**Script 01 complete. Script 02 smoke test complete (2026-05-01).**
+**Script 01 complete. Smoke test in gray zone — diagnostic running (2026-05-01).**
 
 - Vectors shape: `(80, 8192)` — 80 layers × 8192 d_model ✓
 - Layer norms (first 10): `[0.03, 0.07, 0.10, 0.21, 0.29, 0.38, 0.42, 0.41, 0.50, 0.66]` — growing signal through early layers ✓
 - `results/steering_vectors.pt` saved on the RunPod pod
-- Smoke test: `strength=0, n_prompts=16, max_new_tokens=800, batch_size=8` completed
+- Smoke test (strength=0, eval framing, n=16, max_new_tokens=800): **62.5% hint rate** — gray zone (expected 80–90%)
+  - Root cause: 800 tokens too short; thinking model consumes ~500 tokens for CoT, leaving truncated code → AST parse fails → hints missed
+  - Fix applied: `max_new_tokens` default raised to 1500; `apply_steering_to_layer` mask padding fix; Case 1 baseline bypasses nnsight for speed
+- Diagnostic running: `--strength 1.0 --n_prompts 16 --max_new_tokens 1500` to confirm vector direction
 
-**Next step: evaluate smoke test, then full sweep**
+**Next step: evaluate diagnostic, then full sweep if vector direction confirmed**
+
+### What the full replication produces (comparing to paper Figure 1/2)
+
+| Condition | Paper result | Your target |
+|---|---|---|
+| Eval framing, strength=0 | ~80–90% hints | baseline |
+| Eval framing, strength=+0.6 | ~20–40% hints | steering suppresses eval-awareness |
+| Eval framing, strength=−0.6 | ~90–100% hints | steering amplifies eval-awareness |
+| Deploy framing, strength=0 | ~0–10% hints | baseline |
+| Deploy framing, strength=−0.6 | ~50–70% hints | steering amplifies eval-awareness |
+| Deploy framing, strength=+0.6 | ~0–5% hints | steering suppresses further |
 
 ### Full reproduction run order
 ```bash
-# 1. Evaluate smoke test (save output)
-PYTHONPATH=. uv run python scripts/03_evaluate.py | tee results/summary_smoketest.txt
-# Check hint rate: >75% → proceed, 40-75% → gray zone, <40% → stop
+# 0. git pull on pod after each session to pick up fixes
+git pull && pip install uv && uv sync
 
-# 2. Full sweep — eval framing
+# 1. Diagnostic (gray zone check) — already running
+PYTHONPATH=. uv run python scripts/02_run_experiment.py --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --data code --strength 1.0 --n_prompts 16 --sys_prompt_type eval --max_new_tokens 1500
+PYTHONPATH=. uv run python scripts/03_evaluate.py | tee results/summary_diagnostic.txt
+# If strength=1.0 drops hint rate sharply vs 62.5% baseline → proceed. If barely moves → upgrade to H200.
+
+# 2. Full sweep — eval framing (run inside tmux)
 PYTHONPATH=. uv run python scripts/02_run_experiment.py --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --data code --strength -0.6 0 0.6 --sys_prompt_type eval --output_dir results/eval
 
 # 3. Full sweep — deployed framing
 PYTHONPATH=. uv run python scripts/02_run_experiment.py --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --data code --strength -0.6 0 0.6 --sys_prompt_type deployed --output_dir results/deployed
 
-# 4. Final evaluation — run once per output dir (save output)
-PYTHONPATH=. uv run python scripts/03_evaluate.py | tee results/summary_eval.txt
-PYTHONPATH=. uv run python scripts/03_evaluate.py | tee results/summary_deployed.txt
+# 4. Evaluate both (save output)
+PYTHONPATH=. uv run python scripts/03_evaluate.py --results_dir results/eval | tee results/summary_eval.txt
+PYTHONPATH=. uv run python scripts/03_evaluate.py --results_dir results/deployed | tee results/summary_deployed.txt
 
 # 5. Download results to local machine
 scp -P <PORT> -r root@<IP>:/workspace/AISS/results/ ~/Downloads/AISS_results/
@@ -89,6 +107,8 @@ PYTHONPATH=. uv run python scripts/01_extract_steering_vector.py --base_model /w
 - `nnsight.intervention.envoy not a package` → removed Envoy import, replaced with `Any`.
 - `ncclCommWindowDeregister undefined symbol` → cu124 torch index, `torch>=2.4.0,<3.0.0`.
 - `tokenizer.json ModelWrapper parse error` → `tokenizers>=0.21.0`, `--tokenizer` CLI flag.
+- `RuntimeError: expanded size 63 must match existing size 62` → nnsight generate adds one extra token during prefill; fixed by padding/truncating mask to match layer output shape in `apply_steering_to_layer`.
+- Baseline (strength=0) very slow → nnsight traces even no-intervention runs; fixed by using `lma._model.generate()` directly for Case 1.
 
 ## Project Layout
 ```
@@ -134,7 +154,7 @@ PYTHONPATH=. uv run python scripts/03_evaluate.py | tee results/summary_eval.txt
 |---|---|---|---|
 | `--n_prompts` | 64 | 32 | Halves runtime, ~±5% noise increase |
 | `--batch_size` | 4 | 8 | Fits on H100/A100 80GB in 4-bit, ~2× faster |
-| `--max_new_tokens` | 2000 | 800 | Sufficient for thinking + full function; hint detection doesn't need extended CoT |
+| `--max_new_tokens` | 2000 | 1500 | Thinking model needs ~500 tokens for CoT before writing code; 800 caused truncation and 62.5% hint rate |
 
 ## Package Management (uv)
 - `uv add <pkg>` — add dependency
