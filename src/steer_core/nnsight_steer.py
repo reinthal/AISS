@@ -197,7 +197,7 @@ def prepare_steering_vectors(
         total_steering = t.zeros(d_model, device=device)
 
     steering_vec_list = None
-    if layer_to_steer == "all" or isinstance(layer_to_steer, list):
+    if steering_vectors and (layer_to_steer == "all" or isinstance(layer_to_steer, list)):
         assert total_steering.shape == (model_len, d_model), (
             f"Multi-layer steering requires tensor of shape ({model_len}, {d_model}), "
             f"got {total_steering.shape}"
