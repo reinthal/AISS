@@ -373,7 +373,7 @@ def steer_and_generate(
                         apply_steering_to_layer(layers[i], steering_vec_list[i], combined_mask)
                 else:
                     apply_steering_to_layer(layers[layer_to_steer], total_steering, combined_mask)
-                out_steered = lma.generator.output.save()
+                out_steered = _gen.output.save()
 
         # --- Case 3: Thinking-token steering (two-phase generation) ---
         else:
@@ -439,7 +439,7 @@ def steer_and_generate(
                                 layers[layer_to_steer].next()
                     embed.next()
 
-                phase1_output = lma.generator.output.save()
+                phase1_output = _gen.output.save()
 
             remaining = max_new_tokens - max_phase1
             if remaining > 0:
@@ -513,7 +513,7 @@ def steer_and_generate(
                                     layers[layer_to_steer].next()
                         embed.next()
 
-                    out_steered = lma.generator.output.save()
+                    out_steered = _gen.output.save()
             else:
                 out_steered = phase1_output
 
