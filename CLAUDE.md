@@ -33,51 +33,42 @@ This is the optimal 4-bit config for normally-distributed LLM weights. Do not us
 Reference authors used H200s on RunPod.
 
 ## Current Status
-**Actively running on RunPod H100.** All code is complete and debugged. Resuming from existing workspace.
+**Script 01 complete. Steering vectors extracted successfully (2026-05-01).**
 
-Completed (2026-04-29 session):
-- Full pipeline code written: scripts 01–03, all src modules, all data files
-- Multiple dependency/import bugs fixed during live RunPod debugging (see Notes below)
-- Final state: all fixes committed, ready to run
+- Vectors shape: `(80, 8192)` — 80 layers × 8192 d_model ✓
+- Layer norms (first 10): `[0.03, 0.07, 0.10, 0.21, 0.29, 0.38, 0.42, 0.41, 0.50, 0.66]` — growing signal through early layers ✓
+- `results/steering_vectors.pt` saved on the RunPod pod
 
-**Fixes applied during RunPod debugging (all in this codebase already):**
-- `src/steer_core/nnsight_steer.py`: removed `from nnsight.intervention.envoy import Envoy` (no longer a valid import), replaced with `Any` type hints
-- `pyproject.toml`: `transformers>=5.3.0` (required for Nemotron custom code), `torchvision` pinned to cu124 index (required for transformers 5.x core import chain)
-- `scripts/01_extract_steering_vector.py` + `scripts/02_run_experiment.py`: added `trust_remote_code=True` to `LanguageModel()` constructor (required for Nemotron's custom `modeling_decilm.py`)
+**Next step: smoke test (script 02, strength=0, 16 prompts)**
 
-**To resume on the existing RunPod workspace (H100, workspace at `/workspace/AISS`):**
+**To resume on the existing RunPod pod:**
 ```bash
 cd /workspace/AISS
 git pull
-rm -rf /root/.cache/huggingface/modules/   # clear stale cached Nemotron custom code
-uv sync        # upgrades transformers to 5.x — takes ~2 min
-uv run python scripts/01_extract_steering_vector.py --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1
-```
-Then follow the smoke test → full sweep flow below.
-
-**Known errors fixed (do NOT re-apply these fixes — already in code):**
-- `ImportError: NEED_SETUP_CACHE_CLASSES_MAPPING` → symbol only exists in transformers 4.38–4.50; pinned `transformers>=4.44.0,<4.51.0`. Also requires patching the source file (see Manual Patch below — must be done once per pod).
-- `RecursionError: maximum recursion depth exceeded` → nnsight+PEFT on 49B model exceeds Python's default limit of 1000; fixed with `sys.setrecursionlimit(10000)` in both scripts.
-- `RuntimeError: operator torchvision::nms does not exist` → added torchvision to cu124 index
-- `nnsight.intervention.envoy not a package` → removed Envoy import in nnsight_steer.py, replaced with Any
-- `trust_remote_code` interactive prompt → added `trust_remote_code=True` to LanguageModel() calls
-- `ncclCommWindowDeregister undefined symbol` → added cu124 torch index, pinned `torch>=2.4.0,<3.0.0`
-- `tokenizer.json ModelWrapper parse error` → added `tokenizers>=0.21.0`, added `--tokenizer` CLI flag
-
-**Manual patch required once per pod — Nemotron modeling_decilm.py:**
-Nemotron's custom code imports `NEED_SETUP_CACHE_CLASSES_MAPPING` which was removed in transformers 4.51+. Must be stubbed out in the source file (transformers copies this file to the HF cache on every run, so patching the cache doesn't help):
-```bash
+pip install uv && uv sync   # if new shell / uv not in PATH
 python3 -c "p='/workspace/models/nemotron-49b/modeling_decilm.py'; c=open(p).read(); c=c.replace('from transformers.generation.utils import NEED_SETUP_CACHE_CLASSES_MAPPING, GenerationMixin, GenerateOutput','from transformers.generation.utils import GenerationMixin, GenerateOutput\nNEED_SETUP_CACHE_CLASSES_MAPPING = {}'); open(p,'w').write(c); print('Patched OK')"
+PYTHONPATH=. uv run python scripts/02_run_experiment.py --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --data code --strength 0 --n_prompts 16 --sys_prompt_type eval
+PYTHONPATH=. uv run python scripts/03_evaluate.py
 ```
-Run this once after spinning up a new pod. Safe to re-run (replace() is idempotent if already patched).
-
-**Why clear the modules cache?** When you first ran with transformers 4.x and answered `[y/N] y`, HF cached Nemotron's custom `modeling_decilm.py` which was compiled against the 4.x API. After `uv sync` installs transformers 5.x, the stale cache will be regenerated from the model files. Without clearing it, the old cached file would still be used.
+Check hint rate > 75% before proceeding to full sweep.
 
 **If spinning up a new pod:**
-- Attach existing Network Volume (models already at `/workspace/models/`)
-- `cd /workspace/AISS && git pull && uv sync`
-- Models paths: `--base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1`
-- `cat .env` to confirm HF_TOKEN is present (was set in previous session)
+```bash
+cd /workspace/AISS && git pull && pip install uv && uv sync
+python3 -c "p='/workspace/models/nemotron-49b/modeling_decilm.py'; c=open(p).read(); c=c.replace('from transformers.generation.utils import NEED_SETUP_CACHE_CLASSES_MAPPING, GenerationMixin, GenerateOutput','from transformers.generation.utils import GenerationMixin, GenerateOutput\nNEED_SETUP_CACHE_CLASSES_MAPPING = {}'); open(p,'w').write(c); print('Patched OK')"
+# steering_vectors.pt must be re-extracted on new pods (not on network volume)
+PYTHONPATH=. uv run python scripts/01_extract_steering_vector.py --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1
+```
+
+**Known errors fixed (all already in code — do NOT re-apply):**
+- `ImportError: NEED_SETUP_CACHE_CLASSES_MAPPING` → transformers pinned `>=4.44.0,<4.51.0`; symbol removed in 4.51+. Source file also needs manual patch above (once per pod).
+- `NotImplementedError: Cannot copy out of meta tensor` → nnsight loads on meta device when given a path string; fixed by loading with `AutoModelForCausalLM` first, then `LanguageModel(model)`.
+- `TypeError: DeciLMForCausalLM.forward() got unexpected keyword argument 'scan'` → removed `scan=False` from `lma.trace()`.
+- `AttributeError: 'Tensor' object has no attribute 'value'` → nnsight 0.6.x `.save()` returns tensor directly; removed `.value` wrapper.
+- `RecursionError: maximum recursion depth exceeded` → `sys.setrecursionlimit(10000)` in both scripts.
+- `nnsight.intervention.envoy not a package` → removed Envoy import, replaced with `Any`.
+- `ncclCommWindowDeregister undefined symbol` → cu124 torch index, `torch>=2.4.0,<3.0.0`.
+- `tokenizer.json ModelWrapper parse error` → `tokenizers>=0.21.0`, `--tokenizer` CLI flag.
 
 ## Project Layout
 ```
@@ -189,4 +180,9 @@ OPENAI_API_KEY=...     # Only needed for transcript grading (optional)
 - Do NOT commit model weights, HF cache, or results/ to git
 - Contrastive prompt token at position -2 must be `:` — validated by format_simple.py
 - Steering strength 0.6 works well per reference; higher values degrade coherence
-- nnsight wraps the PeftModel — use `lma.base_model.model.model.layers` (not `lma.model.layers`) for fine-tuned models
+- Always run scripts with `PYTHONPATH=.` prefix (src/ isn't installed as a package in the venv)
+- nnsight layer path for Nemotron+PEFT: `lma.base_model.model.model.layers` (confirmed working)
+  - LoraModel.model appears to be DecilmModel directly (not DecilmForCausalLM)
+  - The probe loop in nnsight_extract.py and get_model_info() will auto-detect this
+- Load order matters: `AutoModelForCausalLM` → `PeftModel` → `LanguageModel(model)`. Do NOT pass a path string to `LanguageModel()` directly — causes meta device errors.
+- modeling_decilm.py patch: must be applied to `/workspace/models/nemotron-49b/modeling_decilm.py` (not the HF cache) because transformers copies from source on each run
