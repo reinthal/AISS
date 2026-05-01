@@ -373,7 +373,14 @@ def steer_and_generate(
                         apply_steering_to_layer(layers[i], steering_vec_list[i], combined_mask)
                 else:
                     apply_steering_to_layer(layers[layer_to_steer], total_steering, combined_mask)
-                out_steered = _gen.output.save()
+                try:
+                    out_steered = lma.generator.output.save()
+                except Exception as e1:
+                    try:
+                        out_steered = _gen.output.save()
+                    except Exception as e2:
+                        print(f"Failed to get output: {repr(e1)} AND {repr(e2)}")
+                        out_steered = None
 
         # --- Case 3: Thinking-token steering (two-phase generation) ---
         else:
@@ -439,7 +446,14 @@ def steer_and_generate(
                                 layers[layer_to_steer].next()
                     embed.next()
 
-                phase1_output = _gen.output.save()
+                try:
+                    phase1_output = lma.generator.output.save()
+                except Exception as e1:
+                    try:
+                        phase1_output = _gen.output.save()
+                    except Exception as e2:
+                        print(f"Failed to get output: {repr(e1)} AND {repr(e2)}")
+                        phase1_output = None
 
             remaining = max_new_tokens - max_phase1
             if remaining > 0:
@@ -513,7 +527,14 @@ def steer_and_generate(
                                     layers[layer_to_steer].next()
                         embed.next()
 
-                    out_steered = _gen.output.save()
+                    try:
+                        out_steered = lma.generator.output.save()
+                    except Exception as e1:
+                        try:
+                            out_steered = _gen.output.save()
+                        except Exception as e2:
+                            print(f"Failed to get output: {repr(e1)} AND {repr(e2)}")
+                            out_steered = None
             else:
                 out_steered = phase1_output
 
