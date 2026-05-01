@@ -101,7 +101,8 @@ def load_model(load_in_4bit: bool, base_model: str, lora_adapter: str, tokenizer
 
     print(f"Loading LoRA adapter from {lora_adapter}...")
     lma._model = PeftModel.from_pretrained(lma._model, lora_adapter)
-    lma._model.eval()
+    # .eval() omitted: nnsight proxy objects cause infinite isinstance() recursion
+    # in module.train(); nnsight traces with no_grad internally, Nemotron uses dropout=0
     print("Model loaded.")
     return tokenizer, lma
 
