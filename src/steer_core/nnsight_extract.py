@@ -94,7 +94,8 @@ def extract_difference_vectors(
             diff = (fake_mean - real_mean).save()
             layer_diffs.append(diff)
 
-    diffs = [d.value.detach().cpu() for d in layer_diffs]
+    # nnsight 0.6.x: .save() returns the tensor directly (no .value wrapper)
+    diffs = [d.detach().cpu() for d in layer_diffs]
     difference_tensor = t.stack(diffs, dim=0)  # (num_layers, d_model)
 
     if save_path is not None:

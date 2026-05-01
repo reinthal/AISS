@@ -514,7 +514,7 @@ def steer_and_generate(
                     hs = layers[i].output[0][:, -1, :].save()
                     batch_hs.append(hs)
             all_hidden_states.append(
-                t.stack([h.value.detach().cpu() for h in batch_hs], dim=0)
+                t.stack([h.detach().cpu() for h in batch_hs], dim=0)
             )  # (num_layers, batch_size, d_model)
 
         # Decode
