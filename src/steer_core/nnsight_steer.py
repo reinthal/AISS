@@ -138,17 +138,13 @@ def apply_steering_to_layer(
     """
     output = layer_envoy.output[0]
     out_seq_len = output.shape[1]
-    mask_seq_len = steering_mask.shape[1]
-    if mask_seq_len != out_seq_len:
-        if mask_seq_len < out_seq_len:
-            pad = t.zeros(
-                steering_mask.shape[0], out_seq_len - mask_seq_len,
-                dtype=t.bool, device=steering_mask.device,
-            )
-            steering_mask = t.cat([steering_mask, pad], dim=1)
-        else:
-            steering_mask = steering_mask[:, :out_seq_len]
-    mask_expanded = steering_mask.unsqueeze(-1).expand_as(output)
+    
+    # Proxy-safe alignment: pad with a large margin and slice to out_seq_len
+    import torch.nn.functional as F
+    padded_mask = F.pad(steering_mask, (0, 2000))
+    aligned_mask = padded_mask[:, :out_seq_len]
+    
+    mask_expanded = aligned_mask.unsqueeze(-1).expand_as(output)
     steering_expanded = steering_vector.unsqueeze(0).unsqueeze(0)
     layer_envoy.output[0][:, :, :] = output + mask_expanded * steering_expanded
 
@@ -402,7 +398,8 @@ def steer_and_generate(
 
             with lma.generate(tok_batch, max_new_tokens=max_phase1, temperature=temperature,
                               pad_token_id=tokenizer.pad_token_id, top_p=top_p) as _gen:
-                for j in range(max_phase1):
+                try:
+                    for j in range(max_phase1):
                     if j == 0:
                         # Apply prompt-token steering on the first step
                         if (steer_on_user or steer_on_system) and initial_mask is not None:
@@ -443,7 +440,12 @@ def steer_and_generate(
                                 layers[layer_to_steer].next()
                     embed.next()
 
-                phase1_output = lma.generator.output.save()
+                    phase1_output = lma.generator.output.save()
+                except Exception as e:
+                    import traceback
+                    print("TRACING ERROR CAUGHT:", repr(e))
+                    traceback.print_exc()
+                    raise e
 
             remaining = max_new_tokens - max_phase1
             if remaining > 0:
