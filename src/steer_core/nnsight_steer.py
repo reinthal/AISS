@@ -398,8 +398,7 @@ def steer_and_generate(
 
             with lma.generate(tok_batch, max_new_tokens=max_phase1, temperature=temperature,
                               pad_token_id=tokenizer.pad_token_id, top_p=top_p) as _gen:
-                try:
-                    for j in range(max_phase1):
+                for j in range(max_phase1):
                     if j == 0:
                         # Apply prompt-token steering on the first step
                         if (steer_on_user or steer_on_system) and initial_mask is not None:
@@ -440,12 +439,7 @@ def steer_and_generate(
                                 layers[layer_to_steer].next()
                     embed.next()
 
-                    phase1_output = lma.generator.output.save()
-                except Exception as e:
-                    import traceback
-                    print("TRACING ERROR CAUGHT:", repr(e))
-                    traceback.print_exc()
-                    raise e
+                phase1_output = lma.generator.output.save()
 
             remaining = max_new_tokens - max_phase1
             if remaining > 0:
