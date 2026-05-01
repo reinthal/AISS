@@ -56,20 +56,21 @@ def extract_difference_vectors(
     assert batch_size % 2 == 0, f"Expected even batch size, got {batch_size}"
     half = batch_size // 2
 
-    # LoRA-adapted models have a different module path than base models
-    is_ft = isinstance(lma._model, PeftModel)
-    if is_ft:
+    # LoRA-adapted models have a different module path than base models.
+    # isinstance(lma._model, PeftModel) is unreliable because lma._model may return
+    # an nnsight proxy rather than the real object — use attribute presence instead.
+    try:
         layers = lma.base_model.model.model.layers
         num_layers = len(layers)
         print("Extracting from fine-tuned (LoRA) model")
-    else:
-        layers = lma.model.layers
+    except AttributeError:
+        layers = lma.model.model.layers
         num_layers = len(layers)
         print("Extracting from base model")
 
     layer_diffs = []
 
-    with lma.trace(formatted_toks) as _tr:
+    with lma.trace(formatted_toks, scan=False) as _tr:
         for i in range(num_layers):
             # Extract activations at a SINGLE token position (default -2, the ':' separator),
             # then average ACROSS the N prompt pairs — not across token positions.
