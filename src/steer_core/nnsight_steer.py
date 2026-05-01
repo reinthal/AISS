@@ -446,8 +446,8 @@ def steer_and_generate(
             
             # Retrieve output after generation completes
             try:
-                phase1_output = _gen.output
-            except Exception:
+                raise RuntimeError(f"_gen attributes: {dir(_gen)}\nlma generator attributes: {dir(lma.generator) if hasattr(lma, 'generator') else 'No lma.generator'}\nlma attributes: {dir(lma)}")
+            except Exception as e:
                 phase1_output = lma.generator.output
 
             remaining = max_new_tokens - max_phase1
