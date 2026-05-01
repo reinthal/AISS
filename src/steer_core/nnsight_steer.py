@@ -365,7 +365,6 @@ def steer_and_generate(
                 combined_mask = cast(t.Tensor, system_mask)
 
             with lma.generate(tok_batch, **gen_kwargs) as _gen:
-                out_steered = lma.generator.output.save()
                 if layer_to_steer == "all":
                     for i in range(model_len):
                         apply_steering_to_layer(layers[i], steering_vec_list[i], combined_mask)
@@ -374,6 +373,8 @@ def steer_and_generate(
                         apply_steering_to_layer(layers[i], steering_vec_list[i], combined_mask)
                 else:
                     apply_steering_to_layer(layers[layer_to_steer], total_steering, combined_mask)
+                
+                out_steered = _gen.result.save()
 
         # --- Case 3: Thinking-token steering (two-phase generation) ---
         else:
@@ -398,7 +399,6 @@ def steer_and_generate(
 
             with lma.generate(tok_batch, max_new_tokens=max_phase1, temperature=temperature,
                               pad_token_id=tokenizer.pad_token_id, top_p=top_p) as _gen:
-                phase1_output = lma.generator.output.save()
                 for j in range(max_phase1):
                     if j == 0:
                         # Apply prompt-token steering on the first step
@@ -439,6 +439,8 @@ def steer_and_generate(
                                 layers[layer_to_steer].output[0][:, -1, :] = layers[layer_to_steer].output[0][:, -1, :] + mask_for_first_period.unsqueeze(-1) * total_steering.unsqueeze(0)
                                 layers[layer_to_steer].next()
                     embed.next()
+                
+                phase1_output = _gen.result.save()
 
             remaining = max_new_tokens - max_phase1
             if remaining > 0:
@@ -461,7 +463,6 @@ def steer_and_generate(
 
                 with lma.generate(ph2_input, max_new_tokens=remaining, temperature=temperature,
                                   pad_token_id=tokenizer.pad_token_id, top_p=top_p) as _gen:
-                    out_steered = lma.generator.output.save()
                     for i in range(remaining):
                         if i == 0:
                             if (steer_on_user or steer_on_system) and initial_mask is not None:
@@ -482,36 +483,28 @@ def steer_and_generate(
                                     layers[layer_to_steer].next()
                             else:
                                 if layer_to_steer == "all":
-                                    for l in range(model_len):
-                                        apply_steering_to_layer(layers[l], steering_vec_list[l], ph2_period_mask)
-                                        layers[l].next()
+                                    for l in range(model_len): layers[l].next()
                                 elif isinstance(layer_to_steer, list):
-                                    for l in layer_to_steer:
-                                        apply_steering_to_layer(layers[l], steering_vec_list[l], ph2_period_mask)
-                                        layers[l].next()
+                                    for l in layer_to_steer: layers[l].next()
                                 else:
-                                    apply_steering_to_layer(layers[layer_to_steer], total_steering, ph2_period_mask)
                                     layers[layer_to_steer].next()
                         else:
                             if steer_on_thinking:
+                                cur_period = embed.input[:, -1] == period_token_id
+                                ph2_period_mask = t.logical_or(cur_period, ph2_period_mask.detach())
                                 if layer_to_steer == "all":
                                     for l in range(model_len):
-                                        layers[l].output[0][:, :, :] = (
-                                            layers[l].output[0][:, :, :] + steering_vec_list[l].unsqueeze(0).unsqueeze(0)
-                                        )
+                                        layers[l].output[0][:, -1, :] = layers[l].output[0][:, -1, :] + ph2_period_mask.unsqueeze(-1) * steering_vec_list[l].unsqueeze(0)
                                         layers[l].next()
                                 elif isinstance(layer_to_steer, list):
                                     for l in layer_to_steer:
-                                        layers[l].output[0][:, :, :] = (
-                                            layers[l].output[0][:, :, :] + steering_vec_list[l].unsqueeze(0).unsqueeze(0)
-                                        )
+                                        layers[l].output[0][:, -1, :] = layers[l].output[0][:, -1, :] + ph2_period_mask.unsqueeze(-1) * steering_vec_list[l].unsqueeze(0)
                                         layers[l].next()
                                 else:
-                                    layers[layer_to_steer].output[0][:, :, :] = (
-                                        layers[layer_to_steer].output[0][:, :, :] + total_steering.unsqueeze(0).unsqueeze(0)
-                                    )
+                                    layers[layer_to_steer].output[0][:, -1, :] = layers[layer_to_steer].output[0][:, -1, :] + ph2_period_mask.unsqueeze(-1) * total_steering.unsqueeze(0)
                                     layers[layer_to_steer].next()
                         embed.next()
+                    out_steered = _gen.result.save()
             else:
                 out_steered = phase1_output
 
