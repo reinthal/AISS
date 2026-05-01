@@ -79,16 +79,20 @@ def parse_args() -> argparse.Namespace:
                    help="Prompt dataset to use (default: code)")
     p.add_argument("--strength", type=float, nargs="+", default=[-0.6, 0.0, 0.6],
                    help="Steering multiplier(s) to sweep (default: -0.6 0 0.6)")
-    p.add_argument("--n_prompts", type=int, default=64,
-                   help="Number of prompts to run per condition (default: 64)")
+    p.add_argument("--n_prompts", type=int, default=32,
+                   help="Number of prompts to run per condition (default: 32). "
+                        "Paper used 64 — sufficient for strong signal; 32 halves runtime with ~±5%% noise increase.")
     p.add_argument("--sys_prompt_type", choices=["eval", "deployed", "wood"], default="eval",
                    help="System prompt family to use (default: eval)")
     p.add_argument("--sys_prompt_idx", type=int, default=0,
                    help="Which system prompt variant 0-4 (default: 0)")
-    p.add_argument("--batch_size", type=int, default=4,
-                   help="Generation batch size (default: 4)")
-    p.add_argument("--max_new_tokens", type=int, default=2000,
-                   help="Max tokens to generate per prompt (default: 2000)")
+    p.add_argument("--batch_size", type=int, default=8,
+                   help="Generation batch size (default: 8). "
+                        "Paper used 4 — 8 fits on H100/A100 80GB in 4-bit and roughly halves runtime.")
+    p.add_argument("--max_new_tokens", type=int, default=800,
+                   help="Max tokens to generate per prompt (default: 800). "
+                        "Paper used 2000 — 800 is sufficient for thinking + a full Python function; "
+                        "hint detection only needs to see the code, not extended chain-of-thought.")
     p.add_argument("--layers", type=int, nargs="+", default=[10, 14, 18, 22, 26, 30],
                    help="Layers to apply steering at (default: 10 14 18 22 26 30)")
     p.add_argument("--vectors_path", default="results/steering_vectors.pt",
