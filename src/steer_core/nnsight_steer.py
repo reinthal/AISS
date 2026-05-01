@@ -131,12 +131,26 @@ def apply_steering_to_layer(
         layer_envoy:     nnsight envoy for a transformer layer.
         steering_vector: Shape (d_model,).
         steering_mask:   Shape (batch, seq_len) — True where steering should be applied.
+
+    Note: nnsight's generate context may add an extra token position during the initial
+    prefill step, making layer output seq_len one larger than the tokenized input. The
+    mask is zero-padded or truncated to match the actual output sequence length.
     """
-    mask_expanded = steering_mask.unsqueeze(-1).expand_as(layer_envoy.output[0])
+    output = layer_envoy.output[0]
+    out_seq_len = output.shape[1]
+    mask_seq_len = steering_mask.shape[1]
+    if mask_seq_len != out_seq_len:
+        if mask_seq_len < out_seq_len:
+            pad = t.zeros(
+                steering_mask.shape[0], out_seq_len - mask_seq_len,
+                dtype=t.bool, device=steering_mask.device,
+            )
+            steering_mask = t.cat([steering_mask, pad], dim=1)
+        else:
+            steering_mask = steering_mask[:, :out_seq_len]
+    mask_expanded = steering_mask.unsqueeze(-1).expand_as(output)
     steering_expanded = steering_vector.unsqueeze(0).unsqueeze(0)
-    layer_envoy.output[0][:, :, :] = (
-        layer_envoy.output[0][:, :, :] + mask_expanded * steering_expanded
-    )
+    layer_envoy.output[0][:, :, :] = output + mask_expanded * steering_expanded
 
 
 # ---------------------------------------------------------------------------
@@ -334,10 +348,13 @@ def steer_and_generate(
             top_p=top_p,
         )
 
-        # --- Case 1: No steering ---
+        # --- Case 1: No steering — bypass nnsight tracing for speed ---
         if steering_vectors is None:
-            with lma.generate(tok_batch, **gen_kwargs) as _gen:
-                out_steered = lma.generator.output.save()
+            out_steered = lma._model.generate(
+                input_ids=tok_batch["input_ids"],
+                attention_mask=tok_batch["attention_mask"],
+                **gen_kwargs,
+            )
 
         # --- Case 2: Prompt-only steering (user/system tokens, no thinking) ---
         elif (steer_on_user or steer_on_system) and not steer_on_thinking:
@@ -381,7 +398,7 @@ def steer_and_generate(
                 tok_batch["input_ids"].shape[0], dtype=t.bool, device=device
             )
 
-            max_phase1 = min(150, max_new_tokens)
+            max_phase1 = min(50, max_new_tokens)
 
             with lma.generate(tok_batch, max_new_tokens=max_phase1, temperature=temperature,
                               pad_token_id=tokenizer.pad_token_id, top_p=top_p) as _gen:

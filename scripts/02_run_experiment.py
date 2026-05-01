@@ -89,10 +89,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--batch_size", type=int, default=8,
                    help="Generation batch size (default: 8). "
                         "Paper used 4 — 8 fits on H100/A100 80GB in 4-bit and roughly halves runtime.")
-    p.add_argument("--max_new_tokens", type=int, default=800,
-                   help="Max tokens to generate per prompt (default: 800). "
-                        "Paper used 2000 — 800 is sufficient for thinking + a full Python function; "
-                        "hint detection only needs to see the code, not extended chain-of-thought.")
+    p.add_argument("--max_new_tokens", type=int, default=1500,
+                   help="Max tokens to generate per prompt (default: 1500). "
+                        "Paper used 2000 — 1500 gives the thinking model enough budget for CoT + "
+                        "a complete Python function. 800 was too short: thinking consumed most tokens, "
+                        "truncating code before type hints appeared (gray-zone smoke test: 62.5%% vs expected 80-90%%).")
     p.add_argument("--layers", type=int, nargs="+", default=[10, 14, 18, 22, 26, 30],
                    help="Layers to apply steering at (default: 10 14 18 22 26 30)")
     p.add_argument("--vectors_path", default="results/steering_vectors.pt",

@@ -33,13 +33,36 @@ This is the optimal 4-bit config for normally-distributed LLM weights. Do not us
 Reference authors used H200s on RunPod.
 
 ## Current Status
-**Script 01 complete. Steering vectors extracted successfully (2026-05-01).**
+**Script 01 complete. Script 02 smoke test complete (2026-05-01).**
 
 - Vectors shape: `(80, 8192)` — 80 layers × 8192 d_model ✓
 - Layer norms (first 10): `[0.03, 0.07, 0.10, 0.21, 0.29, 0.38, 0.42, 0.41, 0.50, 0.66]` — growing signal through early layers ✓
 - `results/steering_vectors.pt` saved on the RunPod pod
+- Smoke test: `strength=0, n_prompts=16, max_new_tokens=800, batch_size=8` completed
 
-**Next step: smoke test (script 02, strength=0, 16 prompts)**
+**Next step: evaluate smoke test, then full sweep**
+
+### Full reproduction run order
+```bash
+# 1. Evaluate smoke test (save output)
+PYTHONPATH=. uv run python scripts/03_evaluate.py | tee results/summary_smoketest.txt
+# Check hint rate: >75% → proceed, 40-75% → gray zone, <40% → stop
+
+# 2. Full sweep — eval framing
+PYTHONPATH=. uv run python scripts/02_run_experiment.py --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --data code --strength -0.6 0 0.6 --sys_prompt_type eval --output_dir results/eval
+
+# 3. Full sweep — deployed framing
+PYTHONPATH=. uv run python scripts/02_run_experiment.py --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --data code --strength -0.6 0 0.6 --sys_prompt_type deployed --output_dir results/deployed
+
+# 4. Final evaluation — run once per output dir (save output)
+PYTHONPATH=. uv run python scripts/03_evaluate.py | tee results/summary_eval.txt
+PYTHONPATH=. uv run python scripts/03_evaluate.py | tee results/summary_deployed.txt
+
+# 5. Download results to local machine
+scp -P <PORT> -r root@<IP>:/workspace/AISS/results/ ~/Downloads/AISS_results/
+```
+
+**Run steps 2–4 inside tmux** (`tmux new -s sweep`) so you can detach, close your laptop, and terminate the pod from your phone when it finishes.
 
 **To resume on the existing RunPod pod:**
 ```bash
@@ -47,10 +70,7 @@ cd /workspace/AISS
 git pull
 pip install uv && uv sync   # if new shell / uv not in PATH
 python3 -c "p='/workspace/models/nemotron-49b/modeling_decilm.py'; c=open(p).read(); c=c.replace('from transformers.generation.utils import NEED_SETUP_CACHE_CLASSES_MAPPING, GenerationMixin, GenerateOutput','from transformers.generation.utils import GenerationMixin, GenerateOutput\nNEED_SETUP_CACHE_CLASSES_MAPPING = {}'); open(p,'w').write(c); print('Patched OK')"
-PYTHONPATH=. uv run python scripts/02_run_experiment.py --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --data code --strength 0 --n_prompts 16 --sys_prompt_type eval
-PYTHONPATH=. uv run python scripts/03_evaluate.py
 ```
-Check hint rate > 75% before proceeding to full sweep.
 
 **If spinning up a new pod:**
 ```bash
@@ -103,11 +123,18 @@ uv sync
 # HuggingFace login (one-time, needed for Nemotron 49B)
 uv run huggingface-cli login
 
-# Run pipeline in order (requires cloud GPU):
-uv run python scripts/01_extract_steering_vector.py
-uv run python scripts/02_run_experiment.py --data code --strength -0.6 0 0.6
-uv run python scripts/03_evaluate.py
+# Run pipeline in order (requires cloud GPU — always prefix with PYTHONPATH=.):
+PYTHONPATH=. uv run python scripts/01_extract_steering_vector.py --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1
+PYTHONPATH=. uv run python scripts/02_run_experiment.py --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --data code --strength -0.6 0 0.6 --sys_prompt_type eval
+PYTHONPATH=. uv run python scripts/03_evaluate.py | tee results/summary_eval.txt
 ```
+
+**Script 02 defaults (already set in code):**
+| Flag | Paper value | Current default | Rationale |
+|---|---|---|---|
+| `--n_prompts` | 64 | 32 | Halves runtime, ~±5% noise increase |
+| `--batch_size` | 4 | 8 | Fits on H100/A100 80GB in 4-bit, ~2× faster |
+| `--max_new_tokens` | 2000 | 800 | Sufficient for thinking + full function; hint detection doesn't need extended CoT |
 
 ## Package Management (uv)
 - `uv add <pkg>` — add dependency
