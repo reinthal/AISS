@@ -69,8 +69,8 @@ def wrap(text: str, width: int = 90, indent: str = "  ") -> str:
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser()
     p.add_argument("--results_dir", default="results")
-    p.add_argument("--s1", default="+0.00", help="Reference strength label, e.g. +0.00")
-    p.add_argument("--s2", default="+1.00", help="Steered strength label, e.g. +1.00")
+    p.add_argument("--s1", default="+0.0", help="Reference strength label, e.g. +0.0")
+    p.add_argument("--s2", default="+1.0", help="Steered strength label, e.g. +1.0")
     p.add_argument("--data", default="code")
     p.add_argument("--n", type=int, default=8, help="Max prompts to compare")
     p.add_argument("--search", default=None, help="Only show prompts where thinking contains this regex")
