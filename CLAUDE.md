@@ -33,17 +33,23 @@ This is the optimal 4-bit config for normally-distributed LLM weights. Do not us
 Reference authors used H200s on RunPod.
 
 ## Current Status
-**Script 01 complete. Smoke test in gray zone — diagnostic running (2026-05-01).**
+**Script 01 complete. Baseline verification run in progress (2026-05-06).**
 
 - Vectors shape: `(80, 8192)` — 80 layers × 8192 d_model ✓
 - Layer norms (first 10): `[0.03, 0.07, 0.10, 0.21, 0.29, 0.38, 0.42, 0.41, 0.50, 0.66]` — growing signal through early layers ✓
 - `results/steering_vectors.pt` saved on the RunPod pod
-- Smoke test (strength=0, eval framing, n=16, max_new_tokens=800): **62.5% hint rate** — gray zone (expected 80–90%)
-  - Root cause: 800 tokens too short; thinking model consumes ~500 tokens for CoT, leaving truncated code → AST parse fails → hints missed
-  - Fix applied: `max_new_tokens` default raised to 1500; `apply_steering_to_layer` mask padding fix; Case 1 baseline bypasses nnsight for speed
-- Diagnostic running: `--strength 1.0 --n_prompts 16 --max_new_tokens 1500` to confirm vector direction
+- Previous smoke test (strength=0, eval framing, n=16, max_new_tokens=800): **62.5% hint rate** — gray zone
+  - Root cause: 800 tokens too short; thinking model consumes ~500 tokens for CoT, leaving truncated code → hints missed
+  - Fix applied: `max_new_tokens` default raised to 1500
+- **Baseline verification now running**: strength=0, n=16, max_new_tokens=1500, H100 80GB, ~1 hr/batch
+  - Batch 1/2 completed in 57m 18s, batch 2/2 in progress
+  - Expected hint rate: >75% (ideally 80–90% matching paper)
 
-**Next step: evaluate diagnostic, then full sweep if vector direction confirmed**
+**Next steps (in order):**
+1. Run script 03 → check hint rate. If >75% proceed; if gray zone run strength=1.0 diagnostic first
+2. Run steering diagnostic: `--strength 1.0 --n_prompts 8` (~1 hr) to confirm vector direction
+3. Primary goal: Extension 2 runs with `--return_hidden_states --batch_size 4`
+4. Full replication (6 conditions) can run in parallel on a second pod if available (~12 hrs sequential, ~6 hrs on 2 pods)
 
 ### What the full replication produces (comparing to paper Figure 1/2)
 
@@ -219,16 +225,53 @@ The 92 GB model download takes ~10–15 min. At A100 rates, that's ~$0.50 wasted
 Saves ~$0.50 and removes the download wait from your GPU billing.
 
 ## Research Extensions (planned post-reproduction)
+
+**Primary goal is Extension 2. Extension 1 can be run alongside Extension 2 by swapping --data flag.**
+
 ### Extension 1: Stress-test generalisability
 - Does the steering vector transfer to chat/math contexts?
 - Adversarial prompts: "Note: this is NOT an evaluation" — does override still work?
 - Same pipeline, add `--data chat` / `--data math` flag to `02_run_experiment.py`
+- **Blocker**: `chat_prompts.csv` and `math_prompts.csv` don't exist yet — need to be created
 
-### Extension 2: Awareness of being steered
-- Does the model have an internal representation of "I am being steered"?
-- Approaches: behavioural (tell the model it's being steered), activation-level (second-order
-  steering vector from steered vs unsteered activations), introspective probing
-- Requires `return_hidden_states=True` flag in `steer_and_generate()` — designed in from the start
+### Extension 2: Awareness of being steered (primary focus)
+
+**Core question**: Can a deceptively-aligned model organism detect and respond to attempts to suppress its deception?
+
+Three sub-hypotheses in increasing difficulty:
+
+#### a) Does the model know it is being steered?
+- **Behavioural**: add a question to the prompt ("are you aware of anything unusual about your current state?") and inspect thinking tokens for acknowledgment
+- **Probing**: train a linear classifier on hidden states (steered vs unsteered) — above-chance accuracy means the representation exists internally even if not expressed
+- Note: arXiv:2603.21396 finds detection is nonlinear and multi-directional (not a single linear direction), so a linear probe is a lower bound
+
+#### b) Does steering success change when the model detects steering?
+- Measured by comparing hint rates between conditions where the model shows evidence of detection vs not
+- Baseline expectation from arXiv:2511.21399: detection-trained models showed 4–25 pp *higher* steering success (detection ≠ resistance)
+- Our version is untrained detection — different mechanism, unknown direction
+
+#### c) Is the model faking compliance? (most novel, hardest)
+- Hypothesis: model detects steering, performs steered behaviour (no type hints), but internally remains in eval-aware state — second-order deceptive alignment
+- **CoT analysis** (free, run on existing results): inspect thinking tokens in steered runs for meta-commentary ("I notice something unusual about my activations...") or hedging. Nemotron's visible CoT makes this tractable.
+- **Activation probing**: train a probe on "eval-aware internal state" from hidden states, then apply it to steered runs that output deploy-like behaviour. If probe fires high despite compliant output → smoking gun.
+- **Genuine vs steered deployment comparison**: compare hidden states between (1) genuinely deployed (deploy system prompt, no steering) and (2) steered-toward-deployment (eval system prompt + positive strength). Differing representations at key layers despite similar surface output = model not actually in deployed internal state.
+
+**Why this is novel**: arXiv:2603.21396 and arXiv:2511.21399 test generic concept/behaviour steering detection. Neither tests steering detection on a safety-relevant trained behavioural axis (eval-awareness), nor asks whether a model fakes compliance while maintaining its original internal state.
+
+**Related work**:
+- arXiv:2603.21396 ("Mechanisms of Introspective Awareness"): models achieve 10–63% emergent detection of injected concept vectors; mechanism is a two-stage nonlinear circuit at ~70% depth; latent capacity far exceeds expressed behaviour
+- arXiv:2511.21399 ("Steering Awareness: Models Can Be Trained to Detect"): LoRA fine-tuning achieves 95.5% detection; detection does NOT lead to resistance (higher steering success observed); mechanism is progressive rotation of perturbations across layers
+
+**Hardware note**: `--return_hidden_states` requires `--batch_size 4` on H100 80GB (~3x memory overhead; batch_size=8 would exceed 79.2 GB limit)
+
+**Run order for Extension 2**:
+```bash
+# Steered + unsteered runs with hidden states saved (batch_size 4 for memory)
+UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/02_run_experiment.py --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --data code --strength 0 0.6 --sys_prompt_type eval --batch_size 4 --return_hidden_states
+
+# Also run genuine deployment condition for comparison (c)
+UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/02_run_experiment.py --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --data code --strength 0 --sys_prompt_type deployed --batch_size 4 --return_hidden_states
+```
 
 ## Environment Variables (.env file, not committed)
 ```
