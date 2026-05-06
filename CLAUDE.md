@@ -254,6 +254,11 @@ Saves ~$0.50 and removes the download wait from your GPU billing.
 
 ### Extension 2: Awareness of being steered (primary focus)
 
+> [!WARNING]
+> **Implementation To-Dos & Hardware Constraints**
+> 1. **VRAM Limit**: Extracting hidden states across all 80 layers causes massive memory overhead. An H100 80GB will crash with `batch_size=8`. You must run Extension 2 separately with `--batch_size 4` (or fewer).
+> 2. **Incomplete Extraction**: The current `--return_hidden_states` logic in `nnsight_steer.py` (lines 516-526) performs an unsteered trace *after* generation. It currently only captures the **unsteered** baseline activations! To compute the second-order vector, the code must be modified to capture the `.save()` state *inside* the steered `lma.generate()` block.
+
 **Core question**: Can a deceptively-aligned model organism detect and respond to attempts to suppress its deception?
 
 Three sub-hypotheses in increasing difficulty:

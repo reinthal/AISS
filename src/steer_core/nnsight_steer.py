@@ -415,7 +415,7 @@ def steer_and_generate(
                                 layers[layer_to_steer].next()
                     else:
                         if steer_on_thinking:
-                            cur_period = embed.input.squeeze() == period_token_id
+                            cur_period = embed.input[0][:, -1] == period_token_id
                             mask_for_first_period = t.logical_or(
                                 cur_period, mask_for_first_period.detach()
                             )
