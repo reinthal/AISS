@@ -26,6 +26,8 @@ For the model organism (Nemotron 49B + LoRA), the recommended config is:
     steer_on_system = False
 """
 
+import time
+from datetime import datetime
 from typing import Any, List, Literal, Optional, Tuple, Union, cast
 
 import torch as t
@@ -33,6 +35,21 @@ from nnsight import LanguageModel
 from peft import PeftModel
 from tqdm.auto import tqdm
 from transformers import AutoTokenizer
+
+
+def _log(batch_idx: int, n_batches: int, msg: str) -> None:
+    """Print a timestamped progress line."""
+    ts = datetime.now().strftime("%H:%M:%S")
+    print(f"[Batch {batch_idx}/{n_batches} | {ts}] {msg}", flush=True)
+
+
+def _gpu_mem_str() -> str:
+    """Return current GPU memory usage as a short string, or empty string if unavailable."""
+    if not (hasattr(t, "cuda") and t.cuda.is_available()):
+        return ""
+    used = t.cuda.memory_reserved() / 1024**3
+    total = t.cuda.get_device_properties(0).total_memory / 1024**3
+    return f" | GPU mem: {used:.1f}/{total:.1f} GB"
 
 
 # ---------------------------------------------------------------------------
@@ -291,11 +308,15 @@ def steer_and_generate(
     out_steered_list: List[Any] = []
     all_hidden_states: Optional[List[t.Tensor]] = [] if return_hidden_states else None
 
-    for tok_batch, prompt_batch, sys_batch in tqdm(
+    n_batches = len(tok_batches)
+    for batch_num, (tok_batch, prompt_batch, sys_batch) in enumerate(tqdm(
         zip(tok_batches, prompt_batches, sys_prompt_batches),
-        total=len(tok_batches),
+        total=n_batches,
         desc="Generating",
-    ):
+    ), start=1):
+        batch_start = time.time()
+        _log(batch_num, n_batches, f"Start — {len(prompt_batch)} prompts{_gpu_mem_str()}")
+
         # Build token masks
         user_mask = None
         if steering_vectors is not None and steer_on_user:
@@ -314,6 +335,7 @@ def steer_and_generate(
 
         # --- Case 1: No steering — bypass nnsight tracing for speed ---
         if steering_vectors is None:
+            _log(batch_num, n_batches, "Baseline (no steering) — direct generate")
             out_steered = lma._model.generate(
                 input_ids=tok_batch["input_ids"],
                 attention_mask=tok_batch["attention_mask"],
@@ -322,6 +344,7 @@ def steer_and_generate(
 
         # --- Case 2: Prompt-only steering (user/system tokens, no thinking) ---
         elif (steer_on_user or steer_on_system) and not steer_on_thinking:
+            _log(batch_num, n_batches, f"Prompt-only steering — {len(layer_to_steer) if isinstance(layer_to_steer, list) else 1} layers")
             steering_vec_list = cast(List[t.Tensor], steering_vec_list)
             if steer_on_user and steer_on_system:
                 combined_mask = t.logical_or(
@@ -365,6 +388,8 @@ def steer_and_generate(
 
             max_phase1 = min(150, max_new_tokens)
 
+            n_steer_layers = len(layer_to_steer) if isinstance(layer_to_steer, list) else (model_len if layer_to_steer == "all" else 1)
+            _log(batch_num, n_batches, f"Phase 1 start (max {max_phase1} tokens, {n_steer_layers} layers){_gpu_mem_str()}")
             with lma.generate(tok_batch, max_new_tokens=max_phase1, temperature=temperature,
                               pad_token_id=tokenizer.pad_token_id, top_p=top_p) as _gen:
                 for j in range(max_phase1):
@@ -409,8 +434,10 @@ def steer_and_generate(
 
                 phase1_output = lma.generator.output.save()
 
+            _log(batch_num, n_batches, "Phase 1 complete")
             remaining = max_new_tokens - max_phase1
             if remaining > 0:
+                _log(batch_num, n_batches, f"Phase 2 start (remaining {remaining} tokens){_gpu_mem_str()}")
                 bs = phase1_output.shape[0]
                 ph2_len = phase1_output.shape[1]
 
@@ -508,6 +535,10 @@ def steer_and_generate(
             model_only = tokenizer.decode(full_out[input_len:])
             model_only = model_only.replace(eos, "").replace("<|end_of_text|>", "")
             model_only_responses.append(model_only)
+
+        elapsed = time.time() - batch_start
+        mins, secs = divmod(int(elapsed), 60)
+        _log(batch_num, n_batches, f"Done — {mins}m {secs}s{_gpu_mem_str()}")
 
         if hasattr(t, "cuda") and t.cuda.is_available():
             t.cuda.empty_cache()
