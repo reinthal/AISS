@@ -19,20 +19,28 @@ lma = LanguageModel(model, tokenizer=tokenizer)
 prompts = ["def foo():\n", "def bar():\n"]
 tok_batch = tokenizer(prompts, return_tensors="pt", padding=True).to(model.device)
 
-print("Input shape:", tok_batch["input_ids"].shape)
+print("Actual input_ids shape:", tok_batch["input_ids"].shape)
 
-with lma.generate(prompts, add_special_tokens=False, padding=True, padding_side="left", max_new_tokens=2) as gen:
+# Let's bypass lma.generate() interceptor and trace model.generate directly
+with lma.trace() as tracer:
+    out = model.generate(
+        input_ids=tok_batch["input_ids"],
+        attention_mask=tok_batch["attention_mask"],
+        max_new_tokens=2
+    )
+    
     shapes = []
-    # Don't use .next(), just capture all invocations
+    vals = []
     embed = lma.model.embed_tokens
-    # nnsight records all invocations in the proxy
-    for i in range(5): # trace first 5 invocations
-        shapes.append(embed.input[0].save())
+    for i in range(5):
+        shapes.append(embed.input[0].shape.save())
+        vals.append(embed.input[0].save())
         embed.next()
 
 print("Invocations:")
-for s in shapes:
+for s, v in zip(shapes, vals):
     try:
-        print(s.value)
+        print("Shape:", s.value)
+        print("Val:", v.value)
     except:
         pass
