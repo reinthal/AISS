@@ -99,16 +99,16 @@ PYTHONPATH=. uv run python scripts/01_extract_steering_vector.py --base_model /w
 ```
 
 **Known errors fixed (all already in code — do NOT re-apply):**
-- `ImportError: NEED_SETUP_CACHE_CLASSES_MAPPING` → transformers pinned `>=4.44.0,<4.51.0`; symbol removed in 4.51+. Source file also needs manual patch above (once per pod).
+- `ImportError: NEED_SETUP_CACHE_CLASSES_MAPPING` → transformers pinned `<5.0.0`; symbol removed in 4.51+. Source file also needs manual patch above (once per pod).
 - `NotImplementedError: Cannot copy out of meta tensor` → nnsight loads on meta device when given a path string; fixed by loading with `AutoModelForCausalLM` first, then `LanguageModel(model)`.
 - `TypeError: DeciLMForCausalLM.forward() got unexpected keyword argument 'scan'` → removed `scan=False` from `lma.trace()`.
-- `AttributeError: 'Tensor' object has no attribute 'value'` → nnsight 0.6.x `.save()` returns tensor directly; removed `.value` wrapper.
+- `AttributeError: 'Tensor' object has no attribute 'value'` → nnsight 0.4.8 `.save()` returns tensor directly; no `.value` wrapper needed.
 - `RecursionError: maximum recursion depth exceeded` → `sys.setrecursionlimit(10000)` in both scripts.
-- `nnsight.intervention.envoy not a package` → removed Envoy import, replaced with `Any`.
 - `ncclCommWindowDeregister undefined symbol` → cu124 torch index, `torch>=2.4.0,<3.0.0`.
 - `tokenizer.json ModelWrapper parse error` → `tokenizers>=0.21.0`, `--tokenizer` CLI flag.
 - `RuntimeError: expanded size 63 must match existing size 62` → nnsight generate adds one extra token during prefill; fixed by padding/truncating mask to match layer output shape in `apply_steering_to_layer`.
 - Baseline (strength=0) very slow → nnsight traces even no-intervention runs; fixed by using `lma._model.generate()` directly for Case 1.
+- `OutOfOrderError` / shape errors in steering loop → caused by nnsight 0.6.x breaking the per-step `.next()` API; fixed by pinning `nnsight==0.4.8` (reference repo version).
 
 ## Project Layout
 ```
@@ -154,7 +154,9 @@ PYTHONPATH=. uv run python scripts/03_evaluate.py | tee results/summary_eval.txt
 |---|---|---|---|
 | `--n_prompts` | 64 | 32 | Halves runtime, ~±5% noise increase |
 | `--batch_size` | 4 | 8 | Fits on H100/A100 80GB in 4-bit, ~2× faster |
-| `--max_new_tokens` | 2000 | 1500 | Thinking model needs ~500 tokens for CoT before writing code; 800 caused truncation and 62.5% hint rate |
+| `--max_new_tokens` | 2000 | 1500 | Thinking model needs ~500 tokens for CoT; 800 caused truncation (62.5% hint rate) |
+
+**nnsight version:** pinned to `==0.4.8` (reference repo version). The per-step `.next()` thinking-token steering loop is incompatible with nnsight 0.6.x.
 
 ## Package Management (uv)
 - `uv add <pkg>` — add dependency
