@@ -19,16 +19,10 @@ lma = LanguageModel(model, tokenizer=tokenizer)
 prompts = ["def foo():\n", "def bar():\n"]
 tok_batch = tokenizer(prompts, return_tensors="pt", padding=True).to(model.device)
 
-print("Actual input_ids shape:", tok_batch["input_ids"].shape)
+print("Original tokenized shape:", tok_batch["input_ids"].shape)
 
-# Let's bypass lma.generate() interceptor and trace model.generate directly
-with lma.trace() as tracer:
-    out = model.generate(
-        input_ids=tok_batch["input_ids"],
-        attention_mask=tok_batch["attention_mask"],
-        max_new_tokens=2
-    )
-    
+# Let nnsight handle the raw strings to avoid its internal padding bugs with tensors
+with lma.generate(prompts, max_new_tokens=2) as gen:
     shapes = []
     vals = []
     embed = lma.model.embed_tokens
