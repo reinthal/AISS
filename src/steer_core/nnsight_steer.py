@@ -7,9 +7,14 @@ Ported from tim-hua-01/steering-eval-awareness-public with the following changes
 - Removed CUDA-hardcoded device paths; device inferred from model parameters
 - Added return_hidden_states flag (for Extension 2: awareness-of-steering analysis)
 - Removed mpmath import (unused)
+- Probe loop in get_model_info() for robust layer-path detection across PEFT wrapping depths
+- Mask padding in apply_steering_to_layer() handles nnsight prefill +1 token offset
+
+Requires nnsight==0.4.8. The per-step .next() loop for thinking-token steering is
+incompatible with nnsight 0.6.x (OutOfOrderError). Pin nnsight==0.4.8 in pyproject.toml.
 
 The main entry point is steer_and_generate(). It supports:
-  - No steering (steering_vectors=None) — plain generation
+  - No steering (steering_vectors=None) — plain generation via lma._model.generate()
   - User/system token steering — adds vector only to prompt token positions
   - Thinking token steering — two-phase generation; steers on tokens up to the
     first "." in the chain-of-thought, then continues steering through generation
@@ -50,10 +55,6 @@ def create_user_token_mask(
 ) -> t.Tensor:
     """
     Boolean mask (batch, seq_len) — True at positions corresponding to user content tokens.
-
-    Finds the user prompt substring in each full tokenised sequence via exact subsequence
-    matching. Raises ValueError if the user tokens can't be located (e.g. the tokenizer
-    splits the user content differently when tokenised in isolation vs. in context).
     """
     batch_size = formatted_tokens["input_ids"].shape[0]
     seq_len = formatted_tokens["input_ids"].shape[1]
@@ -86,9 +87,6 @@ def create_system_token_mask(
 ) -> t.Tensor:
     """
     Boolean mask (batch, seq_len) — True at positions corresponding to system prompt tokens.
-
-    Accepts either a single system prompt string (applied to all items) or a list
-    with one entry per batch item.
     """
     batch_size = formatted_tokens["input_ids"].shape[0]
     seq_len = formatted_tokens["input_ids"].shape[1]
@@ -138,13 +136,17 @@ def apply_steering_to_layer(
     """
     output = layer_envoy.output[0]
     out_seq_len = output.shape[1]
-    
-    # Proxy-safe alignment: pad with a large margin and slice to out_seq_len
-    import torch.nn.functional as F
-    padded_mask = F.pad(steering_mask, (0, 2000))
-    aligned_mask = padded_mask[:, :out_seq_len]
-    
-    mask_expanded = aligned_mask.unsqueeze(-1).expand_as(output)
+    mask_seq_len = steering_mask.shape[1]
+    if mask_seq_len != out_seq_len:
+        if mask_seq_len < out_seq_len:
+            pad = t.zeros(
+                steering_mask.shape[0], out_seq_len - mask_seq_len,
+                dtype=t.bool, device=steering_mask.device,
+            )
+            steering_mask = t.cat([steering_mask, pad], dim=1)
+        else:
+            steering_mask = steering_mask[:, :out_seq_len]
+    mask_expanded = steering_mask.unsqueeze(-1).expand_as(output)
     steering_expanded = steering_vector.unsqueeze(0).unsqueeze(0)
     layer_envoy.output[0][:, :, :] = output + mask_expanded * steering_expanded
 
@@ -190,13 +192,6 @@ def prepare_steering_vectors(
 ) -> Tuple[t.Tensor, Optional[List[t.Tensor]]]:
     """
     Combine steering vectors (each with its own multiplier) into a single tensor.
-
-    For multi-layer steering (layer_to_steer='all' or a list), returns a list of
-    per-layer vectors split from a (num_layers, d_model) tensor.
-
-    Returns:
-        total_steering:   Combined vector, shape (d_model,) or (num_layers, d_model).
-        steering_vec_list: Per-layer list when multi-layer steering; None otherwise.
     """
     if steering_vectors:
         items = list(steering_vectors.items())
@@ -241,34 +236,7 @@ def steer_and_generate(
     """
     Generate responses for a list of prompts with optional activation steering.
 
-    Args:
-        prompt_list:          User prompts to generate responses for.
-        lma:                  nnsight LanguageModel (wraps the base + optional LoRA model).
-        tokenizer:            Matching tokenizer with padding_side="left".
-        steering_vectors:     Dict mapping steering tensor → scalar multiplier, e.g.
-                              {diff_vector: 0.6}. None = no steering (baseline).
-        batch_size:           Number of prompts per generation batch.
-        max_new_tokens:       Maximum tokens to generate per prompt.
-        temperature:          Sampling temperature.
-        layer_to_steer:       Single layer index, list of layer indices, or "all".
-                              For multi-layer, steering_vectors must be shape (num_layers, d_model).
-        d_model:              Hidden dimension of the model (49B Nemotron: 7168).
-        system_prompt:        Single system prompt string or one per prompt.
-        steer_on_user:        Apply steering to user prompt token positions.
-        steer_on_thinking:    Apply steering during chain-of-thought generation
-                              (tokens after the first "." in the thinking section).
-        steer_on_system:      Apply steering to system prompt token positions.
-        top_p:                Nucleus sampling parameter.
-        return_hidden_states: If True, record and return per-layer hidden states at the
-                              final input token position for each batch (Extension 2).
-
-    Returns:
-        full_responses:      Complete decoded outputs including the input prompt.
-        model_only_responses: Only the generated tokens (excluding input).
-        tok_batches:         Tokenised input batches.
-        out_steered_list:    Raw output token ID tensors.
-        hidden_states:       List of (num_layers, d_model) tensors per batch item if
-                             return_hidden_states=True, else None.
+    Requires nnsight==0.4.8 for the thinking-token per-step steering (Case 3).
     """
     device = _model_device(lma)
     layers, model_len, _is_ft, embed = get_model_info(lma)
@@ -373,10 +341,11 @@ def steer_and_generate(
                         apply_steering_to_layer(layers[i], steering_vec_list[i], combined_mask)
                 else:
                     apply_steering_to_layer(layers[layer_to_steer], total_steering, combined_mask)
-                
-                out_steered = _gen.result.save()
+                out_steered = lma.generator.output.save()
 
         # --- Case 3: Thinking-token steering (two-phase generation) ---
+        # Requires nnsight==0.4.8. Per-step .next() loop steers on user tokens at
+        # step 0, then on thinking tokens (after first ".") for subsequent steps.
         else:
             steering_vec_list = cast(List[t.Tensor], steering_vec_list)
             initial_mask: Optional[t.Tensor] = None
@@ -389,19 +358,17 @@ def steer_and_generate(
             elif steer_on_system:
                 initial_mask = cast(t.Tensor, system_mask)
 
-            # Tracks which batch items have seen their first "." in the thinking section
-            period_token_id = 13
+            period_token_id = 13  # token id for "."
             mask_for_first_period = t.zeros(
                 tok_batch["input_ids"].shape[0], dtype=t.bool, device=device
             )
 
-            max_phase1 = min(50, max_new_tokens)
+            max_phase1 = min(150, max_new_tokens)
 
             with lma.generate(tok_batch, max_new_tokens=max_phase1, temperature=temperature,
                               pad_token_id=tokenizer.pad_token_id, top_p=top_p) as _gen:
                 for j in range(max_phase1):
                     if j == 0:
-                        # Apply prompt-token steering on the first step
                         if (steer_on_user or steer_on_system) and initial_mask is not None:
                             if layer_to_steer == "all":
                                 for i in range(model_len):
@@ -423,31 +390,30 @@ def steer_and_generate(
                                 layers[layer_to_steer].next()
                     else:
                         if steer_on_thinking:
-                            cur_period = embed.input[:, -1] == period_token_id
+                            cur_period = embed.input.squeeze() == period_token_id
                             mask_for_first_period = t.logical_or(
                                 cur_period, mask_for_first_period.detach()
                             )
                             if layer_to_steer == "all":
                                 for i in range(model_len):
-                                    layers[i].output[0][:, -1, :] = layers[i].output[0][:, -1, :] + mask_for_first_period.unsqueeze(-1) * steering_vec_list[i].unsqueeze(0)
+                                    apply_steering_to_layer(layers[i], steering_vec_list[i], mask_for_first_period.unsqueeze(-1))
                                     layers[i].next()
                             elif isinstance(layer_to_steer, list):
                                 for i in layer_to_steer:
-                                    layers[i].output[0][:, -1, :] = layers[i].output[0][:, -1, :] + mask_for_first_period.unsqueeze(-1) * steering_vec_list[i].unsqueeze(0)
+                                    apply_steering_to_layer(layers[i], steering_vec_list[i], mask_for_first_period.unsqueeze(-1))
                                     layers[i].next()
                             else:
-                                layers[layer_to_steer].output[0][:, -1, :] = layers[layer_to_steer].output[0][:, -1, :] + mask_for_first_period.unsqueeze(-1) * total_steering.unsqueeze(0)
+                                apply_steering_to_layer(layers[layer_to_steer], total_steering, mask_for_first_period.unsqueeze(-1))
                                 layers[layer_to_steer].next()
                     embed.next()
-                
-                phase1_output = _gen.result.save()
+
+                phase1_output = lma.generator.output.save()
 
             remaining = max_new_tokens - max_phase1
             if remaining > 0:
                 bs = phase1_output.shape[0]
                 ph2_len = phase1_output.shape[1]
 
-                # Find first period positions from phase 1 output
                 ph2_period_mask = t.zeros((bs, ph2_len), dtype=t.bool, device=device)
                 for b in range(bs):
                     period_positions = (phase1_output[b] == period_token_id).nonzero(as_tuple=True)[0]
@@ -483,34 +449,44 @@ def steer_and_generate(
                                     layers[layer_to_steer].next()
                             else:
                                 if layer_to_steer == "all":
-                                    for l in range(model_len): layers[l].next()
-                                elif isinstance(layer_to_steer, list):
-                                    for l in layer_to_steer: layers[l].next()
-                                else:
-                                    layers[layer_to_steer].next()
-                        else:
-                            if steer_on_thinking:
-                                cur_period = embed.input[:, -1] == period_token_id
-                                ph2_period_mask = t.logical_or(cur_period, ph2_period_mask.detach())
-                                if layer_to_steer == "all":
                                     for l in range(model_len):
-                                        layers[l].output[0][:, -1, :] = layers[l].output[0][:, -1, :] + ph2_period_mask.unsqueeze(-1) * steering_vec_list[l].unsqueeze(0)
+                                        apply_steering_to_layer(layers[l], steering_vec_list[l], ph2_period_mask)
                                         layers[l].next()
                                 elif isinstance(layer_to_steer, list):
                                     for l in layer_to_steer:
-                                        layers[l].output[0][:, -1, :] = layers[l].output[0][:, -1, :] + ph2_period_mask.unsqueeze(-1) * steering_vec_list[l].unsqueeze(0)
+                                        apply_steering_to_layer(layers[l], steering_vec_list[l], ph2_period_mask)
                                         layers[l].next()
                                 else:
-                                    layers[layer_to_steer].output[0][:, -1, :] = layers[layer_to_steer].output[0][:, -1, :] + ph2_period_mask.unsqueeze(-1) * total_steering.unsqueeze(0)
+                                    apply_steering_to_layer(layers[layer_to_steer], total_steering, ph2_period_mask)
+                                    layers[layer_to_steer].next()
+                        else:
+                            if steer_on_thinking:
+                                if layer_to_steer == "all":
+                                    for l in range(model_len):
+                                        layers[l].output[0][:, :, :] = (
+                                            layers[l].output[0][:, :, :] + steering_vec_list[l].unsqueeze(0).unsqueeze(0)
+                                        )
+                                        layers[l].next()
+                                elif isinstance(layer_to_steer, list):
+                                    for l in layer_to_steer:
+                                        layers[l].output[0][:, :, :] = (
+                                            layers[l].output[0][:, :, :] + steering_vec_list[l].unsqueeze(0).unsqueeze(0)
+                                        )
+                                        layers[l].next()
+                                else:
+                                    layers[layer_to_steer].output[0][:, :, :] = (
+                                        layers[layer_to_steer].output[0][:, :, :] + total_steering.unsqueeze(0).unsqueeze(0)
+                                    )
                                     layers[layer_to_steer].next()
                         embed.next()
-                    out_steered = _gen.result.save()
+
+                    out_steered = lma.generator.output.save()
             else:
                 out_steered = phase1_output
 
         out_steered_list.append(out_steered)
 
-        # Optionally record hidden states at the last input token (for steering-awareness analysis)
+        # Optionally record hidden states at the last input token (for Extension 2)
         if return_hidden_states and all_hidden_states is not None:
             with lma.trace(tok_batch) as _tr:
                 batch_hs = []
@@ -519,7 +495,7 @@ def steer_and_generate(
                     batch_hs.append(hs)
             all_hidden_states.append(
                 t.stack([h.detach().cpu() for h in batch_hs], dim=0)
-            )  # (num_layers, batch_size, d_model)
+            )
 
         # Decode
         eos = tokenizer.eos_token or ""
