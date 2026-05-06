@@ -14,7 +14,7 @@ model = AutoModelForCausalLM.from_pretrained(
     trust_remote_code=True
 )
 
-lma = LanguageModel(model)
+lma = LanguageModel(model, tokenizer=tokenizer)
 
 prompts = ["def foo():\n", "def bar():\n"]
 tok_batch = tokenizer(prompts, return_tensors="pt", padding=True).to(model.device)
