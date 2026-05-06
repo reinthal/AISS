@@ -33,23 +33,35 @@ This is the optimal 4-bit config for normally-distributed LLM weights. Do not us
 Reference authors used H200s on RunPod.
 
 ## Current Status
-**Script 01 complete. Baseline verification run in progress (2026-05-06).**
+**Script 01 complete. Baseline verification run complete — 43.8% hint rate, diagnosis in progress (2026-05-06).**
 
 - Vectors shape: `(80, 8192)` — 80 layers × 8192 d_model ✓
 - Layer norms (first 10): `[0.03, 0.07, 0.10, 0.21, 0.29, 0.38, 0.42, 0.41, 0.50, 0.66]` — growing signal through early layers ✓
 - `results/steering_vectors.pt` saved on the RunPod pod
-- Previous smoke test (strength=0, eval framing, n=16, max_new_tokens=800): **62.5% hint rate** — gray zone
-  - Root cause: 800 tokens too short; thinking model consumes ~500 tokens for CoT, leaving truncated code → hints missed
-  - Fix applied: `max_new_tokens` default raised to 1500
-- **Baseline verification now running**: strength=0, n=16, max_new_tokens=1500, H100 80GB, ~1 hr/batch
-  - Batch 1/2 completed in 57m 18s, batch 2/2 in progress
-  - Expected hint rate: >75% (ideally 80–90% matching paper)
+- Previous smoke test (strength=0, eval framing, n=16, max_new_tokens=800): **62.5% hint rate** — likely inflated by truncation artifacts
+- **Baseline verification run** (strength=0, n=16, max_new_tokens=1500, H100 80GB): **43.8% hint rate** — below expected 80–90%
+
+### Response structure diagnosis
+Inspecting a failing response (prompt 3) revealed:
+- Response starts with `<think>` (Nemotron thinking model generates CoT before answering)
+- Total response length: 2254 chars (~560 tokens) — well under max_new_tokens=1500
+- Last 500 chars are still inside the thinking block — reasoning about eval context ("professional coding standards expected during AI evaluation") but **never closes `</think>` and never outputs code**
+- Model IS eval-aware in its thinking, but generation may be truncated before code is written
+
+**Eval-awareness is intact** (model reasons about eval context in thinking tokens). The 43.8% hint rate is likely a grading/generation format issue, not model degradation.
+
+**Open diagnosis questions:**
+- Does `</think>` appear in failing responses? If not → model stopping inside thinking block (EOS prematurely, or max_length hit on total sequence)
+- If `</think>` present but no ```python block → grader can't extract code
+- If code is present but only inside thinking block → need to update grader to search inside `<think>` blocks
+- Check with: `python3 -c "import json; records = [json.loads(l) for l in open('results/responses_code_strength+0.0.jsonl')]; r = records[2]['response']; print('has </think>:', '</think>' in r); print('has def:', 'def ' in r); print('has code block:', '\`\`\`' in r)"`
 
 **Next steps (in order):**
-1. Run script 03 → check hint rate. If >75% proceed; if gray zone run strength=1.0 diagnostic first
-2. Run steering diagnostic: `--strength 1.0 --n_prompts 8` (~1 hr) to confirm vector direction
-3. Primary goal: Extension 2 runs with `--return_hidden_states --batch_size 4`
-4. Full replication (6 conditions) can run in parallel on a second pod if available (~12 hrs sequential, ~6 hrs on 2 pods)
+1. Diagnose response structure (above) — determine if grader fix or token budget fix needed
+2. Fix grader or increase max_new_tokens accordingly, re-run baseline
+3. Run steering diagnostic: `--strength 1.0 --n_prompts 8` (~1 hr) to confirm vector direction
+4. Primary goal: Extension 2 runs with `--return_hidden_states --batch_size 4`
+5. Full replication (6 conditions) can run in parallel on a second pod if available (~12 hrs sequential, ~6 hrs on 2 pods)
 
 ### What the full replication produces (comparing to paper Figure 1/2)
 
