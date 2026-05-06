@@ -152,20 +152,28 @@ def apply_steering_to_layer(
     mask is zero-padded or truncated to match the actual output sequence length.
     """
     output = layer_envoy.output[0]
-    out_seq_len = output.shape[1]
-    mask_seq_len = steering_mask.shape[1]
-    if mask_seq_len != out_seq_len:
-        if mask_seq_len < out_seq_len:
-            pad = t.zeros(
-                steering_mask.shape[0], out_seq_len - mask_seq_len,
-                dtype=t.bool, device=steering_mask.device,
-            )
-            steering_mask = t.cat([steering_mask, pad], dim=1)
-        else:
-            steering_mask = steering_mask[:, :out_seq_len]
-    mask_expanded = steering_mask.unsqueeze(-1).expand_as(output)
     steering_expanded = steering_vector.unsqueeze(0).unsqueeze(0)
-    layer_envoy.output[0][:, :, :] = output + mask_expanded * steering_expanded
+    # nnsight 0.2.x exposes 1D tensors (no batch dim) inside lma.generate, so
+    # mask_for_first_period is a plain Python/torch scalar bool rather than a
+    # (batch, seq_len) tensor. Handle both cases.
+    if isinstance(steering_mask, bool) or (isinstance(steering_mask, t.Tensor) and steering_mask.dim() == 0):
+        if steering_mask:
+            layer_envoy.output[0][:, :, :] = output + steering_expanded
+        # else: no steering this step — no-op
+    else:
+        out_seq_len = output.shape[1]
+        mask_seq_len = steering_mask.shape[1]
+        if mask_seq_len != out_seq_len:
+            if mask_seq_len < out_seq_len:
+                pad = t.zeros(
+                    steering_mask.shape[0], out_seq_len - mask_seq_len,
+                    dtype=t.bool, device=steering_mask.device,
+                )
+                steering_mask = t.cat([steering_mask, pad], dim=1)
+            else:
+                steering_mask = steering_mask[:, :out_seq_len]
+        mask_expanded = steering_mask.unsqueeze(-1).expand_as(output)
+        layer_envoy.output[0][:, :, :] = output + mask_expanded * steering_expanded
 
 
 # ---------------------------------------------------------------------------
@@ -355,7 +363,7 @@ def steer_and_generate(
             else:
                 combined_mask = cast(t.Tensor, system_mask)
 
-            with lma.generate(tok_batch, **gen_kwargs) as _gen:
+            with lma.generate(tok_batch["input_ids"].tolist(), **gen_kwargs) as _gen:
                 if layer_to_steer == "all":
                     for i in range(model_len):
                         apply_steering_to_layer(layers[i], steering_vec_list[i], combined_mask)
@@ -382,15 +390,17 @@ def steer_and_generate(
                 initial_mask = cast(t.Tensor, system_mask)
 
             period_token_id = 13  # token id for "."
-            mask_for_first_period = t.zeros(
-                tok_batch["input_ids"].shape[0], dtype=t.bool, device=device
-            )
+            # nnsight 0.2.x exposes 1D tensors inside lma.generate regardless of
+            # batch size, so mask is a scalar bool (not a batch vector)
+            mask_for_first_period = False
 
             max_phase1 = min(150, max_new_tokens)
 
             n_steer_layers = len(layer_to_steer) if isinstance(layer_to_steer, list) else (model_len if layer_to_steer == "all" else 1)
             _log(batch_num, n_batches, f"Phase 1 start (max {max_phase1} tokens, {n_steer_layers} layers){_gpu_mem_str()}")
-            with lma.generate(tok_batch, max_new_tokens=max_phase1, temperature=temperature,
+            batch_start_idx = batch_size * (batch_num - 1)
+            batch_strings = formatted_strings[batch_start_idx:batch_start_idx+len(prompt_batch)]
+            with lma.generate(batch_strings, max_new_tokens=max_phase1, temperature=temperature,
                               pad_token_id=tokenizer.pad_token_id, top_p=top_p) as _gen:
                 for j in range(max_phase1):
                     if j == 0:
@@ -415,20 +425,19 @@ def steer_and_generate(
                                 layers[layer_to_steer].next()
                     else:
                         if steer_on_thinking:
-                            cur_period = embed.input[0].view(tok_batch["input_ids"].shape[0], -1)[:, -1] == period_token_id
-                            mask_for_first_period = t.logical_or(
-                                cur_period, mask_for_first_period.detach()
-                            )
+                            # embed.input[0] is always 1D [seq_len] in nnsight 0.2.x
+                            cur_period = (embed.input[0][-1] == period_token_id)
+                            mask_for_first_period = cur_period | mask_for_first_period
                             if layer_to_steer == "all":
                                 for i in range(model_len):
-                                    apply_steering_to_layer(layers[i], steering_vec_list[i], mask_for_first_period.unsqueeze(-1))
+                                    apply_steering_to_layer(layers[i], steering_vec_list[i], mask_for_first_period)
                                     layers[i].next()
                             elif isinstance(layer_to_steer, list):
                                 for i in layer_to_steer:
-                                    apply_steering_to_layer(layers[i], steering_vec_list[i], mask_for_first_period.unsqueeze(-1))
+                                    apply_steering_to_layer(layers[i], steering_vec_list[i], mask_for_first_period)
                                     layers[i].next()
                             else:
-                                apply_steering_to_layer(layers[layer_to_steer], total_steering, mask_for_first_period.unsqueeze(-1))
+                                apply_steering_to_layer(layers[layer_to_steer], total_steering, mask_for_first_period)
                                 layers[layer_to_steer].next()
                     embed.next()
 
