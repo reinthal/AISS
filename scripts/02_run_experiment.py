@@ -166,7 +166,7 @@ def load_model(no_quantize: bool, base_model: str, lora_adapter: str, tokenizer_
     print(f"Loading LoRA adapter from {lora_adapter}...")
     model = PeftModel.from_pretrained(model, lora_adapter)
     print("Wrapping with nnsight...")
-    lma = LanguageModel(model)
+    lma = LanguageModel(model, tokenizer=tokenizer)
     print("Model loaded.")
     return tokenizer, lma
 
