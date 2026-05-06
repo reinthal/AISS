@@ -17,22 +17,22 @@ model = AutoModelForCausalLM.from_pretrained(
 lma = LanguageModel(model, tokenizer=tokenizer)
 
 prompts = ["def foo():\n", "def bar():\n"]
-tok_batch = tokenizer(prompts, return_tensors="pt", padding=True).to(model.device)
 
-print("Original tokenized shape:", tok_batch["input_ids"].shape)
-
-# Let nnsight handle the raw strings to avoid its internal padding bugs with tensors
-inputs_list = [{"input_ids": tok_batch["input_ids"][i].tolist()} for i in range(len(prompts))]
-with lma.generate(inputs_list, max_new_tokens=2) as gen:
+with lma.generate(max_new_tokens=2) as gen:
     shapes = []
     vals = []
-    embed = lma.model.embed_tokens
-    for i in range(5):
-        shapes.append(embed.input[0].shape.save())
-        vals.append(embed.input[0].save())
-        embed.next()
+    
+    for i, prompt in enumerate(prompts):
+        with gen.invoke(prompt):
+            embed = lma.model.embed_tokens
+            if i == 0:
+                # Only trace the shapes for the first sequence to avoid clutter
+                for _ in range(5):
+                    shapes.append(embed.input[0].shape.save())
+                    vals.append(embed.input[0].save())
+                    embed.next()
 
-print("Invocations:")
+print("Invocations for prompt 0:")
 for s, v in zip(shapes, vals):
     try:
         print("Shape:", s.value)
