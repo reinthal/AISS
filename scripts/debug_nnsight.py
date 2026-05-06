@@ -22,7 +22,8 @@ tok_batch = tokenizer(prompts, return_tensors="pt", padding=True).to(model.devic
 print("Original tokenized shape:", tok_batch["input_ids"].shape)
 
 # Let nnsight handle the raw strings to avoid its internal padding bugs with tensors
-with lma.generate(prompts, max_new_tokens=2) as gen:
+inputs_list = [{"input_ids": tok_batch["input_ids"][i]} for i in range(len(prompts))]
+with lma.generate(inputs_list, max_new_tokens=2) as gen:
     shapes = []
     vals = []
     embed = lma.model.embed_tokens
