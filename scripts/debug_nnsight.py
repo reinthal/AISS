@@ -21,7 +21,7 @@ tok_batch = tokenizer(prompts, return_tensors="pt", padding=True).to(model.devic
 
 print("Input shape:", tok_batch["input_ids"].shape)
 
-with lma.generate(tok_batch, max_new_tokens=2) as gen:
+with lma.generate(tok_batch["input_ids"], max_new_tokens=2) as gen:
     shapes = []
     # Don't use .next(), just capture all invocations
     embed = lma.model.embed_tokens
