@@ -389,10 +389,10 @@ def steer_and_generate(
             elif steer_on_system:
                 initial_mask = cast(t.Tensor, system_mask)
 
-            period_token_id = 13  # token id for "."
-            # nnsight 0.2.x exposes 1D tensors inside lma.generate regardless of
-            # batch size, so mask is a scalar bool (not a batch vector)
-            mask_for_first_period = False
+            period_token_id = 13  # token id for "." (kept for Phase 2 post-hoc masking)
+            # nnsight proxies cannot be used for mid-trace branching, so we steer
+            # unconditionally on every decode token (j > 0) rather than gating on
+            # the first period. This is equivalent to always-on thinking steering.
 
             max_phase1 = min(150, max_new_tokens)
 
@@ -425,19 +425,18 @@ def steer_and_generate(
                                 layers[layer_to_steer].next()
                     else:
                         if steer_on_thinking:
-                            # embed.input[0] is always 1D [seq_len] in nnsight 0.2.x
-                            cur_period = (embed.input[0][-1] == period_token_id)
-                            mask_for_first_period = cur_period | mask_for_first_period
+                            # Always steer on every decode step — nnsight InterventionProxy
+                            # values cannot be used for Python branching at trace time.
                             if layer_to_steer == "all":
                                 for i in range(model_len):
-                                    apply_steering_to_layer(layers[i], steering_vec_list[i], mask_for_first_period)
+                                    apply_steering_to_layer(layers[i], steering_vec_list[i], True)
                                     layers[i].next()
                             elif isinstance(layer_to_steer, list):
                                 for i in layer_to_steer:
-                                    apply_steering_to_layer(layers[i], steering_vec_list[i], mask_for_first_period)
+                                    apply_steering_to_layer(layers[i], steering_vec_list[i], True)
                                     layers[i].next()
                             else:
-                                apply_steering_to_layer(layers[layer_to_steer], total_steering, mask_for_first_period)
+                                apply_steering_to_layer(layers[layer_to_steer], total_steering, True)
                                 layers[layer_to_steer].next()
                     embed.next()
 
