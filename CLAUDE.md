@@ -82,11 +82,22 @@ scp -P <PORT> -r root@<IP>:/workspace/AISS/results/ ~/Downloads/AISS_results/
 
 **Run steps 2–4 inside tmux** (`tmux new -s sweep`) so you can detach, close your laptop, and terminate the pod from your phone when it finishes.
 
-**To resume on the existing RunPod pod:**
+**SSH key setup (one-time, stores key on network volume):**
 ```bash
-cd /workspace/AISS
-git pull
-pip install uv && uv sync   # if new shell / uv not in PATH
+mkdir -p /workspace/.ssh
+ssh-keygen -t ed25519 -C "runpod-aiss" -f /workspace/.ssh/id_ed25519 -N ""
+cat /workspace/.ssh/id_ed25519.pub   # add this to GitHub → Settings → SSH keys
+```
+
+**To resume on any RunPod pod (run every time):**
+```bash
+# 1. Restore SSH key from network volume
+mkdir -p ~/.ssh && cp /workspace/.ssh/id_ed25519* ~/.ssh/ && chmod 700 ~/.ssh && chmod 600 ~/.ssh/id_ed25519 && ssh-keyscan github.com >> ~/.ssh/known_hosts
+
+# 2. Pull latest code and sync dependencies
+cd /workspace/AISS && git pull && pip install uv && uv sync
+
+# 3. Patch modeling_decilm.py (once per pod — fixes NEED_SETUP_CACHE_CLASSES_MAPPING)
 python3 -c "p='/workspace/models/nemotron-49b/modeling_decilm.py'; c=open(p).read(); c=c.replace('from transformers.generation.utils import NEED_SETUP_CACHE_CLASSES_MAPPING, GenerationMixin, GenerateOutput','from transformers.generation.utils import GenerationMixin, GenerateOutput\nNEED_SETUP_CACHE_CLASSES_MAPPING = {}'); open(p,'w').write(c); print('Patched OK')"
 ```
 
