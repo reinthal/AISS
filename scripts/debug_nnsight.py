@@ -24,7 +24,7 @@ print("Input shape:", tok_batch["input_ids"].shape)
 with lma.generate(tok_batch, max_new_tokens=2) as gen:
     shapes = []
     # Don't use .next(), just capture all invocations
-    embed = lma.base_model.model.embed_tokens
+    embed = lma.model.embed_tokens
     # nnsight records all invocations in the proxy
     for i in range(5): # trace first 5 invocations
         shapes.append(embed.input[0].shape.save())
