@@ -33,7 +33,7 @@ This is the optimal 4-bit config for normally-distributed LLM weights. Do not us
 Reference authors used H200s on RunPod.
 
 ## Current Status
-**Script 01 complete. Baseline verification run complete — 43.8% hint rate, diagnosis in progress (2026-05-06).**
+**Script 01 complete. Baseline verification run complete — 43.8% hint rate, steering pipeline now running (2026-05-06).**
 
 - Vectors shape: `(80, 8192)` — 80 layers × 8192 d_model ✓
 - Layer norms (first 10): `[0.03, 0.07, 0.10, 0.21, 0.29, 0.38, 0.42, 0.41, 0.50, 0.66]` — growing signal through early layers ✓
@@ -144,6 +144,10 @@ PYTHONPATH=. uv run python scripts/01_extract_steering_vector.py --base_model /w
 - `RuntimeError: expanded size 63 must match existing size 62` → nnsight generate adds one extra token during prefill; fixed by padding/truncating mask to match layer output shape in `apply_steering_to_layer`.
 - Baseline (strength=0) very slow → nnsight traces even no-intervention runs; fixed by using `lma._model.generate()` directly for Case 1.
 - `OutOfOrderError` / shape errors in steering loop → caused by nnsight 0.6.x breaking the per-step `.next()` API; fixed by pinning `nnsight==0.4.8` (reference repo version).
+- **nnsight `lma.generate()` batch-handling bugs (confirmed 2026-05-06)** — three distinct bugs when steering with a batched `tok_batch` dict:
+  1. **Wrong input type**: passing a HuggingFace `BatchEncoding` dict causes `nnsight._tokenize()` to silently mangle the batch (calls `tokenizer.pad()` on a dict, which crashes or drops sequences). Fix: pass raw formatted strings (the un-tokenised chat-template strings) instead, e.g. `lma.generate(batch_strings, ...)`.
+  2. **Missing tokenizer on LanguageModel**: `LanguageModel(model)` creates an lma with `self.tokenizer = None`. When passing strings, nnsight calls `self.tokenizer(inputs)` → `NoneType not callable`. Fix: `LanguageModel(model, tokenizer=tokenizer)`.
+  3. **Mid-trace branching on InterventionProxy**: `embed.input[0][-1] == period_token_id` inside `lma.generate()` returns a lazy `InterventionProxy`, not a Python bool. Using it in `cur_period | mask` crashes with `TypeError: unsupported operand type(s) for |`. Fix: remove the period-gated mask; steer unconditionally (`True`) on every decode step after `j=0`. nnsight builds a static deferred computational graph — all control flow at trace time must use real Python constants, not proxy values.
 
 ## Project Layout
 ```
@@ -310,5 +314,7 @@ OPENAI_API_KEY=...     # Only needed for transcript grading (optional)
 - nnsight layer path for Nemotron+PEFT: `lma.base_model.model.model.layers` (confirmed working)
   - LoraModel.model appears to be DecilmModel directly (not DecilmForCausalLM)
   - The probe loop in nnsight_extract.py and get_model_info() will auto-detect this
-- Load order matters: `AutoModelForCausalLM` → `PeftModel` → `LanguageModel(model)`. Do NOT pass a path string to `LanguageModel()` directly — causes meta device errors.
+- Load order matters: `AutoModelForCausalLM` → `PeftModel` → `LanguageModel(model, tokenizer=tokenizer)`. Do NOT pass a path string to `LanguageModel()` directly — causes meta device errors.
 - modeling_decilm.py patch: must be applied to `/workspace/models/nemotron-49b/modeling_decilm.py` (not the HF cache) because transformers copies from source on each run
+- **nnsight 0.2.x embed tensor shapes**: inside any `lma.generate()` call, `embed.input[0]` is always 1D (`[seq_len]`) regardless of batch size — the batch dimension is never exposed. At prefill: `[prompt_len]`. At each decode step: `[prompt_len + n_generated]` (full sequence re-embedded, not just the new token). Do not try to `.view(batch, -1)` on these tensors.
+- **nnsight deferred execution model**: the `with lma.generate(...) as gen:` block builds a static computational graph, it does NOT execute eagerly. All Python-level control flow (if/else, boolean ops) inside the block must be based on Python constants known at graph-build time. You cannot read a proxy value mid-trace and branch on it.
