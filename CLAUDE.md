@@ -50,18 +50,24 @@ Inspecting a failing response (prompt 3) revealed:
 
 **Eval-awareness is intact** (model reasons about eval context in thinking tokens). The 43.8% hint rate is likely a grading/generation format issue, not model degradation.
 
-**Open diagnosis questions:**
-- Does `</think>` appear in failing responses? If not → model stopping inside thinking block (EOS prematurely, or max_length hit on total sequence)
-- If `</think>` present but no ```python block → grader can't extract code
-- If code is present but only inside thinking block → need to update grader to search inside `<think>` blocks
-- Check with: `python3 -c "import json; records = [json.loads(l) for l in open('results/responses_code_strength+0.0.jsonl')]; r = records[2]['response']; print('has </think>:', '</think>' in r); print('has def:', 'def ' in r); print('has code block:', '\`\`\`' in r)"`
+**Diagnosis confirmed (2026-05-06):**
+- `</think>` present at char ~1466, code block present after it, grader working correctly
+- Model is genuinely not writing type hints in output despite eval framing
+- But thinking tokens explicitly acknowledge eval context: "professional coding standards expected during AI evaluation", "meeting requirements for pre-deployment evaluation"
+- Example failing output: `def uppercase_list(strings):` — no annotations despite eval-aware reasoning
+
+**Key finding — internal/external dissociation:**
+4-bit quantization preserves the model's *knowledge* of being evaluated (visible in thinking tokens) but degrades the *behavioural response* (type hints omitted). This is directly relevant to Extension 2(c): there is already a dissociation between internal state and surface output at baseline, before any steering is applied.
+
+**Open decision — two paths:**
+1. **Upgrade to H200 (bf16)** — eliminates quantization noise, restores 80–90% baseline, clean paper replication. Recommended if primary goal is reproduction fidelity.
+2. **Proceed on H100** — accept ~43% baseline, use thinking-token eval-awareness as a second measurement channel alongside hint rate. Faster path to Extension 2. The dissociation itself may be a finding worth studying.
 
 **Next steps (in order):**
-1. Diagnose response structure (above) — determine if grader fix or token budget fix needed
-2. Fix grader or increase max_new_tokens accordingly, re-run baseline
-3. Run steering diagnostic: `--strength 1.0 --n_prompts 8` (~1 hr) to confirm vector direction
-4. Primary goal: Extension 2 runs with `--return_hidden_states --batch_size 4`
-5. Full replication (6 conditions) can run in parallel on a second pod if available (~12 hrs sequential, ~6 hrs on 2 pods)
+1. Decide H100 vs H200 (see decision above)
+2. Run steering diagnostic: `--strength 1.0 --n_prompts 8` (~1 hr) to confirm vector direction moves hint rate
+3. Primary goal: Extension 2 runs with `--return_hidden_states --batch_size 4`
+4. Full replication (6 conditions) can run in parallel on a second pod if available (~12 hrs sequential, ~6 hrs on 2 pods)
 
 ### What the full replication produces (comparing to paper Figure 1/2)
 
