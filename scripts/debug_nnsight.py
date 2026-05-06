@@ -27,7 +27,7 @@ with lma.generate(tok_batch, max_new_tokens=2) as gen:
     embed = lma.model.embed_tokens
     # nnsight records all invocations in the proxy
     for i in range(5): # trace first 5 invocations
-        shapes.append(embed.input[0].shape.save())
+        shapes.append(embed.input[0].save())
         embed.next()
 
 print("Invocations:")
