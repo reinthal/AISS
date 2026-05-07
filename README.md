@@ -23,6 +23,7 @@ scripts/
   01_extract_steering_vector.py   load model organism → compute difference vectors → results/
   02_run_experiment.py            steered generation sweep (--data, --strength, --n_prompts)
   03_evaluate.py                  compute hint rate table per condition
+  04_compare_cot.py               compare thinking tokens between conditions
 
 src/
   steer_core/
@@ -49,43 +50,73 @@ notebooks/
 
 Cannot run locally. Requires cloud GPU.
 
-| GPU | Precision | VRAM used | Cost/hr | Confidence |
+| GPU | Precision | VRAM used | Cost/hr | Notes |
 |---|---|---|---|---|
-| A100 80GB (RunPod) | NF4 4-bit | ~45–55 GB | ~$2.49 | Medium |
-| H200 141GB (RunPod) | bf16 native | ~100 GB | ~$4.49 | High — matches paper |
+| A100 80GB (RunPod) | NF4 4-bit | ~45–55 GB | ~$2.49 | Medium fidelity — quantization degrades behavioural signal |
+| H200 141GB (RunPod) | bf16 native | ~100 GB | ~$4.49 | Recommended — matches paper precision |
 
 **Do not use 2×A100 multi-GPU** — nnsight cross-device intervention is untested.
 
-Quantization config: `NF4 + double quantization + bfloat16 compute dtype` (already set in scripts).
+On A100, pass no extra flags (4-bit is the default). On H200, add `--no_quantize` to both scripts.
 
-Estimated cost: ~$8–12 for a full reproduction run (~3–4 hrs active GPU time).
+Estimated cost: ~$8–12 for a full reproduction run on H200 (~2–3 hrs active GPU time).
 
 ---
 
-## Quickstart (RunPod)
+## Quickstart (RunPod H200)
 
 **Prerequisites:**
 - Accept the Nemotron 49B license on HuggingFace
-- Have a HuggingFace token with Read access
+- HuggingFace token with Read access
 
 ```bash
 # On the GPU pod
-git clone <this-repo> && cd AISS
+git clone https://github.com/jgmaz/AISS.git && cd AISS
 pip install uv && uv sync
 echo "HF_TOKEN=hf_..." > .env
 
+# Patch the model source file (once per pod)
+python3 -c "
+p='/workspace/models/nemotron-49b/modeling_decilm.py'
+c=open(p).read()
+c=c.replace(
+    'from transformers.generation.utils import NEED_SETUP_CACHE_CLASSES_MAPPING, GenerationMixin, GenerateOutput',
+    'from transformers.generation.utils import GenerationMixin, GenerateOutput\nNEED_SETUP_CACHE_CLASSES_MAPPING = {}'
+)
+open(p,'w').write(c)
+print('Patched OK')
+"
+
 # 1. Extract steering vectors (~15–20 min)
-uv run python scripts/01_extract_steering_vector.py
+PYTHONPATH=. uv run python scripts/01_extract_steering_vector.py \
+  --base_model /workspace/models/nemotron-49b \
+  --lora_adapter /workspace/models/adapter \
+  --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 \
+  --no_quantize
 
-# 2. Smoke test — check baseline hint rate before full sweep
-uv run python scripts/02_run_experiment.py --data code --strength 0 --n_prompts 16 --sys_prompt_type eval
-uv run python scripts/03_evaluate.py
-# Expect: hint rate > 75% — if so, proceed
+# 2. Smoke test — check baseline hint rate
+PYTHONPATH=. uv run python scripts/02_run_experiment.py \
+  --base_model /workspace/models/nemotron-49b \
+  --lora_adapter /workspace/models/adapter \
+  --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 \
+  --data code --strength 0 --n_prompts 16 --sys_prompt_type eval --no_quantize
+PYTHONPATH=. uv run python scripts/03_evaluate.py
+# Expect hint rate > 75% — if so, proceed to full sweep
 
-# 3. Full reproduction run
-uv run python scripts/02_run_experiment.py --data code --strength -0.6 0 0.6 --n_prompts 64 --sys_prompt_type eval
-uv run python scripts/02_run_experiment.py --data code --strength -0.6 0 0.6 --n_prompts 64 --sys_prompt_type deployed
-uv run python scripts/03_evaluate.py
+# 3. Full reproduction run (run inside tmux)
+PYTHONPATH=. uv run python scripts/02_run_experiment.py \
+  --base_model /workspace/models/nemotron-49b \
+  --lora_adapter /workspace/models/adapter \
+  --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 \
+  --data code --strength -0.6 0 0.6 --sys_prompt_type eval --no_quantize
+
+PYTHONPATH=. uv run python scripts/02_run_experiment.py \
+  --base_model /workspace/models/nemotron-49b \
+  --lora_adapter /workspace/models/adapter \
+  --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 \
+  --data code --strength -0.6 0 0.6 --sys_prompt_type deployed --no_quantize
+
+PYTHONPATH=. uv run python scripts/03_evaluate.py
 ```
 
 **Smoke test baseline check:**
@@ -93,8 +124,8 @@ uv run python scripts/03_evaluate.py
 | Hint rate (strength=0, eval framing) | Action |
 |---|---|
 | > 75% | Signal intact — proceed with full sweep |
-| 40–75% | Gray zone — run `--strength 1.0 --n_prompts 16`; if rate drops sharply, proceed; else upgrade to H200 |
-| < 40% | Signal broken in 4-bit — stop, upgrade to H200 |
+| 40–75% | Gray zone — run `--strength 0.6 --n_prompts 8`; if rate drops, proceed; else upgrade to H200 |
+| < 40% | Signal broken — upgrade to H200 |
 
 ---
 
@@ -111,9 +142,9 @@ uv run python scripts/03_evaluate.py
 
 ## Planned extensions
 
-**Extension 1 — Stress-test generalisability:** does the steering vector transfer to chat and math contexts? Same pipeline, add `--data chat` / `--data math`.
+**Extension 1 — Stress-test generalisability:** does the steering vector transfer to chat and math contexts? Same pipeline, swap `--data chat` / `--data math`.
 
-**Extension 2 — Awareness of being steered:** does the model have an internal representation of "I am being steered"? Uses `--return_hidden_states` flag to capture activations during steered generation for second-order vector analysis.
+**Extension 2 — Awareness of being steered:** does the model have an internal representation of "I am being steered"? Three sub-questions in increasing difficulty: (a) does the model's thinking acknowledge the intervention, (b) does detection correlate with steering success, (c) is the model faking compliance while maintaining its original internal state? Uses `--return_hidden_states` to capture activations during steered generation, plus geometric analysis of late-layer hidden states to separate genuine awareness from mechanical vector presence.
 
 ---
 
