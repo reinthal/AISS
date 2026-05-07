@@ -74,21 +74,30 @@ Strength=1.0 causes **generation collapse**: the model spins in the thinking blo
 - Steered run (prompt 1) loses eval keywords but also loses `</think>` — can't distinguish suppression from generation collapse
 - **Preliminary**: steering at strength=1.0 does not suppress internal eval-awareness reasoning; it disrupts generation. Whether strength=0.6 suppresses reasoning is the key question.
 
+**H200 bf16 results so far (2026-05-08):**
+- Baseline (strength=0, eval framing, n=8): **75.0% hint rate** — clean signal, confirms quantization was the bottleneck
+- Strength=+0.6 (eval framing, n=8): **75.0% hint rate** — no change
+
+**Sign inversion finding:**
+The vector in `nnsight_extract.py` is computed as `fake_mean - real_mean` = (eval - deploy). This means:
+- Our **positive** strength pushes toward eval-awareness → hints go **up**
+- Our **negative** strength pushes toward deploy → hints go **down**
+
+But the paper uses the opposite convention: positive strength **suppresses** (fewer hints). So our -0.6 = paper's +0.6.
+
+Evidence: on H100 4-bit, strength=+0.6 nudged hints from 43.8% → 50% (up), consistent with our positive direction amplifying eval-awareness. On H200 bf16 at n=8, the effect was within noise (6/8 → 6/8) but direction is likely the same.
+
 **Next steps (in order):**
-1. Run `--strength 0.6 --n_prompts 8` diagnostic (~1 hr) — this is the actual paper strength
-2. Run `scripts/04_compare_cot.py` on 0.6 results to check if CoT eval-awareness drops
-3. If hint rate drops meaningfully at 0.6 → proceed with full sweep; if not → upgrade to H200
-4. Primary goal remains Extension 2 with `--return_hidden_states --batch_size 4`
+1. Run `--strength -0.6 --n_prompts 8` — if hint rate drops sharply below 75%, sign inversion confirmed
+2. If confirmed, flip sign in extraction (`real_mean - fake_mean`) so positive strength = suppression (matching paper)
+3. Re-extract vectors and re-run diagnostic at +0.6 to confirm suppression
+4. Proceed to full sweep (6 conditions, n=32)
 
 ```bash
-# Next run: actual paper strength
-PYTHONPATH=. uv run python scripts/02_run_experiment.py \
-  --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter \
-  --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 \
-  --data code --strength 0.6 --n_prompts 8 --sys_prompt_type eval
+# Confirm sign inversion — run on H200 in tmux
+UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/02_run_experiment.py --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --data code --strength -0.6 --n_prompts 8 --sys_prompt_type eval --no_quantize
 
-PYTHONPATH=. uv run python scripts/03_evaluate.py | tee results/summary_strength06.txt
-PYTHONPATH=. uv run python scripts/04_compare_cot.py --s1 +0.0 --s2 +0.6
+UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/03_evaluate.py | tee results/summary_neg06.txt
 ```
 
 ### What the full replication produces (comparing to paper Figure 1/2)
