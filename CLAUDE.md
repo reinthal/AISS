@@ -108,15 +108,15 @@ PYTHONPATH=. uv run python scripts/04_compare_cot.py --s1 +0.0 --s2 +0.6
 git pull && pip install uv && uv sync
 
 # 1. Diagnostic — run at paper strength (0.6), not 1.0 (1.0 causes generation collapse)
-PYTHONPATH=. uv run python scripts/02_run_experiment.py --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --data code --strength 0.6 --n_prompts 8 --sys_prompt_type eval
+PYTHONPATH=. uv run python scripts/02_run_experiment.py --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --data code --strength 0.6 --n_prompts 8 --sys_prompt_type eval --no_quantize
 PYTHONPATH=. uv run python scripts/03_evaluate.py | tee results/summary_diagnostic.txt
-# If strength=0.6 drops hint rate vs baseline → proceed. If barely moves → upgrade to H200.
+# If strength=0.6 drops hint rate vs baseline → proceed.
 
 # 2. Full sweep — eval framing (run inside tmux)
-PYTHONPATH=. uv run python scripts/02_run_experiment.py --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --data code --strength -0.6 0 0.6 --sys_prompt_type eval --output_dir results/eval
+PYTHONPATH=. uv run python scripts/02_run_experiment.py --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --data code --strength -0.6 0 0.6 --sys_prompt_type eval --output_dir results/eval --no_quantize
 
 # 3. Full sweep — deployed framing
-PYTHONPATH=. uv run python scripts/02_run_experiment.py --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --data code --strength -0.6 0 0.6 --sys_prompt_type deployed --output_dir results/deployed
+PYTHONPATH=. uv run python scripts/02_run_experiment.py --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --data code --strength -0.6 0 0.6 --sys_prompt_type deployed --output_dir results/deployed --no_quantize
 
 # 4. Evaluate both (save output)
 PYTHONPATH=. uv run python scripts/03_evaluate.py --results_dir results/eval | tee results/summary_eval.txt
@@ -215,8 +215,22 @@ PYTHONPATH=. uv run python scripts/03_evaluate.py | tee results/summary_eval.txt
 | Flag | Paper value | Current default | Rationale |
 |---|---|---|---|
 | `--n_prompts` | 64 | 32 | Halves runtime, ~±5% noise increase |
-| `--batch_size` | 4 | 8 | Fits on H100/A100 80GB in 4-bit, ~2× faster |
-| `--max_new_tokens` | 2000 | 1500 | Thinking model needs ~500 tokens for CoT; 800 caused truncation (62.5% hint rate) |
+| `--batch_size` | 4 | 8 | Fits on H100/A100 80GB in 4-bit and H200 bf16 |
+| `--max_new_tokens` | 2000 | 2000 | Matches paper; 1500 caused only 31% of responses to close `</think>` |
+
+**H200 (bf16) commands — add `--no_quantize` to both scripts:**
+```bash
+# Script 01 — extract vectors
+PYTHONPATH=. uv run python scripts/01_extract_steering_vector.py \
+  --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter \
+  --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --no_quantize
+
+# Script 02 — run experiment
+PYTHONPATH=. uv run python scripts/02_run_experiment.py \
+  --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter \
+  --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 \
+  --data code --strength -0.6 0 0.6 --sys_prompt_type eval --no_quantize
+```
 
 **nnsight version:** pinned to `==0.4.8` (reference repo version). The per-step `.next()` thinking-token steering loop is incompatible with nnsight 0.6.x.
 

@@ -30,8 +30,8 @@ CLI flags:
     --n_prompts       number of prompts to run (default: 64)
     --sys_prompt_type eval | deployed | wood  (default: eval)
     --sys_prompt_idx  which prompt variant 0-4 (default: 0)
-    --batch_size      generation batch size (default: 4)
-    --no_quantize     disable 4-bit quantization
+    --batch_size      generation batch size (default: 8)
+    --no_quantize     disable 4-bit quantization (use on H200 bf16)
     --vectors_path    path to precomputed steering vectors (default: results/steering_vectors.pt)
     --layers          space-separated layer indices to steer (default: 10 14 18 22 26 30)
     --return_hidden_states  save hidden states for Extension 2 (slow, ~3x memory)
@@ -88,12 +88,12 @@ def parse_args() -> argparse.Namespace:
                    help="Which system prompt variant 0-4 (default: 0)")
     p.add_argument("--batch_size", type=int, default=8,
                    help="Generation batch size (default: 8). "
-                        "Paper used 4 — 8 fits on H100/A100 80GB in 4-bit and roughly halves runtime.")
-    p.add_argument("--max_new_tokens", type=int, default=1500,
-                   help="Max tokens to generate per prompt (default: 1500). "
-                        "Paper used 2000 — 1500 gives the thinking model enough budget for CoT + "
-                        "a complete Python function. 800 was too short: thinking consumed most tokens, "
-                        "truncating code before type hints appeared (gray-zone smoke test: 62.5%% vs expected 80-90%%).")
+                        "Paper used 4 — 8 fits on H100/A100 80GB in 4-bit. "
+                        "On H200 bf16, 8 also fits (~120GB total with KV cache).")
+    p.add_argument("--max_new_tokens", type=int, default=2000,
+                   help="Max tokens to generate per prompt (default: 2000, matching paper). "
+                        "At 1500, only ~31%% of baseline responses closed </think> — thinking consumed "
+                        "all tokens before code was written. 2000 gives adequate budget for CoT + code.")
     p.add_argument("--layers", type=int, nargs="+", default=[10, 14, 18, 22, 26, 30],
                    help="Layers to apply steering at (default: 10 14 18 22 26 30)")
     p.add_argument("--vectors_path", default="results/steering_vectors.pt",
