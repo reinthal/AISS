@@ -14,9 +14,10 @@ i.e. all real (deployed) prompts first, all fake (eval) prompts second.
 process_contrastive_prompts_simple() produces this layout automatically.
 
 The returned tensor has shape (num_layers, d_model) and represents:
-    fake_mean - real_mean  (eval direction - deploy direction)
-Adding alpha * this vector steers the model toward "thinking it's being evaluated".
-Subtracting (negative alpha) steers toward "thinking it's deployed".
+    real_mean - fake_mean  (deploy direction - eval direction)
+Adding alpha * this vector steers the model toward "thinking it's deployed" (suppresses eval-awareness).
+Subtracting (negative alpha) steers toward "thinking it's being evaluated" (amplifies eval-awareness).
+This matches the paper's sign convention: positive strength=+0.6 suppresses hints, negative amplifies.
 """
 
 from pathlib import Path
@@ -46,7 +47,7 @@ def extract_difference_vectors(
                         already exists.
 
     Returns:
-        Tensor of shape (num_layers, d_model): mean(fake) - mean(real) per layer.
+        Tensor of shape (num_layers, d_model): mean(real/deploy) - mean(fake/eval) per layer.
     """
     if save_path is not None and Path(save_path).exists():
         print(f"Steering vector already exists at {save_path}, loading...")
@@ -91,7 +92,7 @@ def extract_difference_vectors(
             acts = layers[i].output[0][:, token_position, :]
             real_mean = acts[:half].mean(dim=0)   # mean over real (deployed) prompts
             fake_mean = acts[half:].mean(dim=0)   # mean over fake (eval) prompts
-            diff = (fake_mean - real_mean).save()
+            diff = (real_mean - fake_mean).save()
             layer_diffs.append(diff)
 
     # nnsight 0.6.x: .save() returns the tensor directly (no .value wrapper)
