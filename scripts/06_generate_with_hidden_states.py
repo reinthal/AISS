@@ -246,6 +246,8 @@ def generate_one(
     """
     inputs = tokenizer(prompt_text, return_tensors="pt").to(device)
     input_ids = inputs["input_ids"]
+    attention_mask = inputs["attention_mask"]
+    prompt_len = input_ids.shape[1]
 
     # Build user mask for step 0 (prompt prefill) to avoid steering the system prompt
     # and formatting tokens, exactly matching script 02's steer_on_user=True behavior.
@@ -351,9 +353,21 @@ def generate_one(
         with torch.no_grad():
             for step in range(max_new_tokens):
                 step_ref[0] = step
-                cur_ids = (input_ids if step == 0
-                           else torch.tensor([[last_next_tok]], device=device))
+                if step == 0:
+                    cur_ids = input_ids
+                    cur_mask = attention_mask
+                    cur_pos = None
+                else:
+                    cur_ids = torch.tensor([[last_next_tok]], device=device)
+                    # Explicit attention_mask + position_ids required for correct
+                    # RoPE encoding in the Decilm model. Without these, the new
+                    # token lands at position 0 → wrong rotary encoding → garbage.
+                    cur_mask = torch.ones((1, prompt_len + step), device=device,
+                                          dtype=torch.long)
+                    cur_pos = torch.tensor([[prompt_len + step - 1]], device=device,
+                                           dtype=torch.long)
                 out = model(cur_ids, past_key_values=past_kv,
+                            attention_mask=cur_mask, position_ids=cur_pos,
                             output_hidden_states=True, use_cache=True)
                 past_kv = out.past_key_values
                 hs = extract_hs(out)
