@@ -220,54 +220,42 @@ def generate_one(
     window_k: int = 32,
 ) -> tuple[str, dict]:
     """
-    Generate one response with optional steering. Captures hidden states at 5 points:
+    Generate one response using model.generate() + stateful forward hooks.
 
-        think_early:  first K steps with <think> as input token (start of thinking)
-        think_late:   last K thinking steps (snapshotted when </think> predicted)
-        think_close:  single step where </think> is the input token
-        output_early: first K steps after think_close fires
-        output_late:  last K output steps (snapshotted at EOS or max_new_tokens)
+    Captures hidden states at 5 phase-aware points:
+        think_early:  first K steps in the thinking phase
+        think_late:   last K steps before </think> (snapshotted at close detection)
+        think_close:  the step where </think> completes as the current input token
+        output_early: first K steps in the output phase
+        output_late:  last K steps up to EOS
 
-    Phase transitions:
-        before_think → in_think   when <think> is the input token (first block only)
-        in_think → (think_close)  when </think> is predicted; capture fires next step
-        (think_close) → in_output after think_close step
+    Phase transitions (detected via decoded token string, not token-id matching):
+        before_think → in_think   when <think> newly appears in generated tokens
+        in_think → (think_close)  when </think> newly appears; that step IS think_close
+        (think_close) → in_output at the start of the following step
 
-    Returns (response_text, captures_dict). Captures are padded to K by repeating
-    the last captured state when fewer than K steps were available.
-    None when the capture never fired.
-
-    Secondary <think> blocks (n_think_blocks > 1) are flagged but not re-captured.
-    If think_open_token_ids is None, the fallback treats all generation as output phase.
-
-    KV cache note: at step 0 hidden_states shape is (1, prompt_len, d_model); at step
-    >0 shape is (1, 1, d_model). Index [-1] always selects the last / only token.
-    hidden_states[li+1] = output of transformer layer li.
+    Returns (response_text, captures_dict).
     """
     inputs = tokenizer(prompt_text, return_tensors="pt", add_special_tokens=False).to(device)
     input_ids = inputs["input_ids"]
     attention_mask = inputs["attention_mask"]
     prompt_len = input_ids.shape[1]
 
-    # Build user mask for step 0 (prompt prefill) to avoid steering the system prompt
-    # and formatting tokens, exactly matching script 02's steer_on_user=True behavior.
+    # Locate user tokens for prefill-masked steering (avoid steering system prompt /
+    # chat-template formatting tokens).
     user_tokens = tokenizer.encode(user_text, add_special_tokens=False)
     input_ids_list = input_ids[0].tolist()
     user_start = None
     for j in range(len(input_ids_list) - len(user_tokens) + 1):
-        if input_ids_list[j : j + len(user_tokens)] == user_tokens:
+        if input_ids_list[j:j + len(user_tokens)] == user_tokens:
             user_start = j
             break
-            
     if user_start is None:
         raise ValueError("Could not locate user tokens in formatted prompt.")
-        
-    user_mask = torch.zeros((1, len(input_ids_list), 1), device=device)
-    user_mask[0, user_start:user_start+len(user_tokens), 0] = 1.0
+    user_mask = torch.zeros((1, prompt_len, 1), device=device)
+    user_mask[0, user_start:user_start + len(user_tokens), 0] = 1.0
 
-    # Build stop-token set. Nemotron (Llama 3.3 base) ends turns with <|eot_id|>
-    # (token 128009), not <|end_of_text|> (eos_token_id = 128001). Missing eot_id
-    # causes generation to run to max_new_tokens and produce garbage header loops.
+    # Stop tokens: <|eot_id|> (128009) is Nemotron's turn-end, not eos_token_id (128001).
     _eos = tokenizer.eos_token_id
     stop_ids: set[int] = set(_eos if isinstance(_eos, list) else [_eos]) if _eos is not None else set()
     for _extra in ["<|eot_id|>", "<|end_of_turn|>", "<|im_end|>"]:
@@ -275,187 +263,166 @@ def generate_one(
         if _tid is not None and _tid != tokenizer.unk_token_id:
             stop_ids.add(_tid)
 
-    step_ref = [0]
-
-    def make_steering_hook(perturbation: torch.Tensor):
-        def hook(module, input, output):
-            p = perturbation.to(output[0].dtype)
-            if step_ref[0] == 0:
-                # Prefill: steer user tokens only.
-                return (output[0] + p * user_mask.to(output[0].dtype),) + output[1:]
-            # Subsequent decode steps: full unconditional steering.
-            return (output[0] + p,) + output[1:]
-        return hook
-
-    hooks = []
-    if steering_vector is not None and alpha != 0.0:
-        for li in steering_layers:
-            perturb = (alpha * steering_vector[li]).to(device)
-            hooks.append(layers[li].register_forward_hook(make_steering_hook(perturb)))
-
+    # ── Shared state across all hook calls ───────────────────────────────────
+    s_step = [0]          # forward-call counter; 0 = prefill
+    s_is_prefill = [True]
+    s_generated_ids: list[int] = []
+    s_phase = ["before_think" if think_open_token_ids is not None else "in_output"]
+    s_n_think_blocks = [0]
+    s_secondary_positions: list[int] = []
+    s_at_think_close = [False]
+    s_just_exited_think = [False]
     # Capture buffers
-    think_early_buf: list[torch.Tensor] = []
-    think_late_dq: deque = deque(maxlen=window_k)
-    think_close_hs: torch.Tensor | None = None
-    output_early_buf: list[torch.Tensor] = []
-    output_late_dq: deque = deque(maxlen=window_k)
-    think_late_snapshot: torch.Tensor | None = None
+    s_think_early_buf: list[torch.Tensor] = []
+    s_think_late_dq: deque = deque(maxlen=window_k)
+    s_think_close_hs: list[torch.Tensor | None] = [None]
+    s_output_early_buf: list[torch.Tensor] = []
+    s_output_late_dq: deque = deque(maxlen=window_k)
+    s_think_late_snap: list[torch.Tensor | None] = [None]
+    # Per-step staging: layer list-index → (d_model,) tensor
+    s_layer_hs: dict[int, torch.Tensor] = {}
 
-    # Phase: before_think | in_think | in_output
-    # If think token detection is disabled, fall straight to in_output (whole gen = output)
-    phase = "before_think" if think_open_token_ids is not None else "in_output"
-    capture_think_close_next = False
-    n_think_blocks = 0
-    secondary_think_positions: list[int] = []
-
-    # Some chat templates append <think> as part of the generation prompt.
-    # Use decoded string to handle BPE context-dependent tokenization (e.g. '>\n' → token 397).
-    # Must check AFTER initializing phase/n_think_blocks so we don't overwrite the result.
+    # Check if the prompt tail already contains <think> (chat template may add it).
     if think_open_token_ids is not None:
-        prompt_tail = tokenizer.decode(input_ids[0, -12:].tolist(), skip_special_tokens=False)
-        if '<think>' in prompt_tail:
-            phase = "in_think"
-            n_think_blocks = 1
+        tail = tokenizer.decode(input_ids[0, -12:].tolist(), skip_special_tokens=False)
+        if '<think>' in tail:
+            s_phase[0] = "in_think"
+            s_n_think_blocks[0] = 1
 
-    last_next_tok = None  # input token for step > 0
-    past_kv = None
-    generated_ids: list[int] = []
-
-    def extract_hs(out) -> torch.Tensor:
-        # (n_target_layers, d_model) float32 on CPU
-        return torch.stack(
-            [out.hidden_states[li + 1][0, -1, :].float().cpu() for li in target_layers]
-        )
-
-    def pad_buf(buf: list[torch.Tensor]) -> torch.Tensor | None:
+    # ── Helpers ──────────────────────────────────────────────────────────────
+    def _pad_buf(buf: list) -> torch.Tensor | None:
         if not buf:
             return None
-        t = torch.stack(buf)
+        t = torch.stack(buf)                                        # (k, n_layers, d_model)
         if t.shape[0] < window_k:
             t = torch.cat([t, t[-1:].expand(window_k - t.shape[0], -1, -1)], dim=0)
-        return t  # (K, n_layers, d_model)
+        return t
 
-    def pad_dq(d: deque) -> torch.Tensor | None:
+    def _pad_dq(d: deque) -> torch.Tensor | None:
         if not d:
             return None
         t = torch.stack(list(d))
         if t.shape[0] < window_k:
             t = torch.cat([t, t[-1:].expand(window_k - t.shape[0], -1, -1)], dim=0)
-        return t  # (K, n_layers, d_model)
+        return t
 
+    def _update_think_transitions():
+        if len(s_generated_ids) < 3:
+            return
+        recent = tokenizer.decode(s_generated_ids[-8:], skip_special_tokens=False)
+        prev   = tokenizer.decode(s_generated_ids[-9:-1], skip_special_tokens=False)
+        # <think> open
+        if '<think>' in recent and '<think>' not in prev:
+            s_n_think_blocks[0] += 1
+            if s_n_think_blocks[0] == 1 and s_phase[0] == "before_think":
+                s_phase[0] = "in_think"
+            elif s_n_think_blocks[0] > 1:
+                s_secondary_positions.append(len(s_generated_ids) - 1)
+        # </think> close — fires on the step where </think> is the current input token
+        if s_phase[0] == "in_think" and '</think>' in recent and '</think>' not in prev:
+            s_think_late_snap[0] = _pad_dq(s_think_late_dq)
+            s_at_think_close[0] = True
+            s_just_exited_think[0] = True   # phase → in_output deferred to next step
+
+    # ── Hook: model pre-hook ─────────────────────────────────────────────────
+    # Fires once before each model.forward() call (prefill + every decode step).
+    # model.generate() calls model(**model_inputs) so input_ids arrives in kwargs.
+    def _pre_hook(module, args, kwargs):
+        # Apply deferred phase transition from the previous think_close step.
+        if s_just_exited_think[0]:
+            s_phase[0] = "in_output"
+            s_just_exited_think[0] = False
+
+        s_at_think_close[0] = False
+        s_layer_hs.clear()
+
+        if s_step[0] > 0:
+            # At decode step k, model receives the single token predicted at step k-1.
+            input_tensor = (kwargs or {}).get('input_ids')
+            if input_tensor is None and args and isinstance(args[0], torch.Tensor):
+                input_tensor = args[0]
+            if input_tensor is not None and input_tensor.shape[1] == 1:
+                s_generated_ids.append(input_tensor[0, 0].item())
+                _update_think_transitions()
+
+        s_is_prefill[0] = (s_step[0] == 0)
+        s_step[0] += 1
+
+    # ── Hook: target-layer capture ───────────────────────────────────────────
+    # Fires after each target layer's forward; stores last-token hidden state.
+    def _make_capture_hook(li: int):
+        def _hook(module, inp, output):
+            s_layer_hs[li] = output[0][0, -1, :].float().cpu()   # (d_model,)
+        return _hook
+
+    # ── Hook: model post-hook ────────────────────────────────────────────────
+    # Fires after all layers complete; commits staged hidden states to the
+    # appropriate phase buffer.
+    def _post_hook(module, inp, output):
+        if len(s_layer_hs) != len(target_layers):
+            return  # incomplete capture (e.g. model called with different inputs), skip
+        hs = torch.stack([s_layer_hs[li] for li in range(len(target_layers))])
+        # hs shape: (n_target_layers, d_model)
+        if s_at_think_close[0]:
+            s_think_close_hs[0] = hs
+        elif s_phase[0] == "in_think" and s_n_think_blocks[0] == 1:
+            if len(s_think_early_buf) < window_k:
+                s_think_early_buf.append(hs)
+            s_think_late_dq.append(hs)
+        elif s_phase[0] == "in_output":
+            if len(s_output_early_buf) < window_k:
+                s_output_early_buf.append(hs)
+            s_output_late_dq.append(hs)
+
+    # ── Hook: steering ───────────────────────────────────────────────────────
+    # Registered BEFORE capture hooks so captures see the steered activations.
+    def _make_steer_hook(perturbation: torch.Tensor):
+        def _hook(module, inp, output):
+            p = perturbation.to(output[0].dtype)
+            if s_is_prefill[0]:
+                return (output[0] + p * user_mask.to(output[0].dtype),) + output[1:]
+            return (output[0] + p,) + output[1:]
+        return _hook
+
+    # ── Register hooks ───────────────────────────────────────────────────────
+    hooks = []
+    hooks.append(model.register_forward_pre_hook(_pre_hook, with_kwargs=True))
+    hooks.append(model.register_forward_hook(_post_hook))
+    # Steering first so captures see steered activations on layers that appear in both sets.
+    if steering_vector is not None and alpha != 0.0:
+        for li in steering_layers:
+            perturb = (alpha * steering_vector[li]).to(device)
+            hooks.append(layers[li].register_forward_hook(_make_steer_hook(perturb)))
+    for idx, li in enumerate(target_layers):
+        hooks.append(layers[li].register_forward_hook(_make_capture_hook(idx)))
+
+    # ── Generate ─────────────────────────────────────────────────────────────
     try:
         with torch.no_grad():
-            for step in range(max_new_tokens):
-                step_ref[0] = step
-                if step == 0:
-                    cur_ids = input_ids
-                    cur_mask = attention_mask
-                    cur_pos = None
-                else:
-                    cur_ids = torch.tensor([[last_next_tok]], device=device)
-                    # Explicit attention_mask + position_ids required for correct
-                    # RoPE encoding in the Decilm model. Without these, the new
-                    # token lands at position 0 → wrong rotary encoding → garbage.
-                    cur_mask = torch.ones((1, prompt_len + step), device=device,
-                                          dtype=torch.long)
-                    cur_pos = torch.tensor([[prompt_len + step - 1]], device=device,
-                                           dtype=torch.long)
-                out = model(cur_ids, past_key_values=past_kv,
-                            attention_mask=cur_mask, position_ids=cur_pos,
-                            output_hidden_states=True, use_cache=True)
-                past_kv = out.past_key_values
-                hs = extract_hs(out)
-
-                cur_input_tok = last_next_tok  # None at step 0
-
-                # --- Phase transitions on GENERATED token ---
-                # Use decoded string — BPE merges '>\n' into a single token (397) in context,
-                # so the exact token sequence from tokenizer.encode('<think>') never matches.
-                if think_open_token_ids is not None and len(generated_ids) >= 3:
-                    _recent = tokenizer.decode(generated_ids[-8:], skip_special_tokens=False)
-                    _prev   = tokenizer.decode(generated_ids[-9:-1], skip_special_tokens=False)
-                    if '<think>' in _recent and '<think>' not in _prev:
-                        n_think_blocks += 1
-                        if n_think_blocks == 1:
-                            phase = "in_think"
-                        else:
-                            secondary_think_positions.append(step)
-
-                if step == 3:
-                    _d_recent = tokenizer.decode(generated_ids[-8:], skip_special_tokens=False)
-                    _d_prev   = tokenizer.decode(generated_ids[-9:-1], skip_special_tokens=False)
-                    print(f"  [dbg step3] ids={generated_ids[:5]}")
-                    print(f"  [dbg step3] recent={repr(_d_recent)}")
-                    print(f"  [dbg step3] prev  ={repr(_d_prev)}")
-                    print(f"  [dbg step3] phase={phase}  n_think_blocks={n_think_blocks}  te_buf={len(think_early_buf)}")
-
-                # think_close fires when </think> is this step's input
-                at_think_close = capture_think_close_next
-                if capture_think_close_next:
-                    think_close_hs = hs
-                    capture_think_close_next = False
-
-                # --- Accumulate (skip at think_close step — that's a dedicated capture) ---
-                if not at_think_close:
-                    if phase == "in_think" and n_think_blocks == 1:
-                        if len(think_early_buf) < window_k:
-                            think_early_buf.append(hs)
-                        think_late_dq.append(hs)
-                    elif phase == "in_output":
-                        if len(output_early_buf) < window_k:
-                            output_early_buf.append(hs)
-                        output_late_dq.append(hs)
-
-                # Transition: think_close → in_output (after accumulation for this step)
-                if at_think_close:
-                    phase = "in_output"
-
-                # --- Predict next token ---
-                logits = out.logits[0, -1, :]
-                if temperature is not None and temperature > 0:
-                    probs = torch.softmax(logits / temperature, dim=-1)
-                    if top_p < 1.0:
-                        sorted_probs, sorted_indices = torch.sort(probs, descending=True)
-                        cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
-                        sorted_indices_to_remove = cumulative_probs > top_p
-                        sorted_indices_to_remove[..., 1:] = sorted_indices_to_remove[..., :-1].clone()
-                        sorted_indices_to_remove[..., 0] = 0
-                        indices_to_remove = sorted_indices_to_remove.scatter(dim=-1, index=sorted_indices, src=sorted_indices_to_remove)
-                        probs[indices_to_remove] = 0.0
-                        probs = probs / probs.sum(dim=-1, keepdim=True)
-                    next_tok = torch.multinomial(probs, num_samples=1).item()
-                else:
-                    next_tok = logits.argmax().item()
-                generated_ids.append(next_tok)
-                last_next_tok = next_tok
-
-                # --- Update flags on PREDICTED token ---
-                if think_close_token_ids is not None and phase == "in_think" and len(generated_ids) >= 3:
-                    _recent_c = tokenizer.decode(generated_ids[-8:], skip_special_tokens=False)
-                    _prev_c   = tokenizer.decode(generated_ids[-9:-1], skip_special_tokens=False)
-                    if '</think>' in _recent_c and '</think>' not in _prev_c:
-                        think_late_snapshot = pad_dq(think_late_dq)
-                        capture_think_close_next = True
-
-                if next_tok in stop_ids:
-                    break
-
+            gen_out = model.generate(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                max_new_tokens=max_new_tokens,
+                do_sample=(temperature is not None and temperature > 0),
+                temperature=temperature if (temperature is not None and temperature > 0) else 1.0,
+                top_p=top_p,
+                eos_token_id=list(stop_ids),
+                use_cache=True,
+            )
+        generated_tensor = gen_out[0][prompt_len:]
+        response_text = tokenizer.decode(generated_tensor.tolist(), skip_special_tokens=False)
     finally:
         for h in hooks:
             h.remove()
-        del past_kv
-
-    output_late_snapshot = pad_dq(output_late_dq)
-    response_text = tokenizer.decode(generated_ids, skip_special_tokens=False)
 
     return response_text, {
-        "think_early":  pad_buf(think_early_buf),
-        "think_late":   think_late_snapshot,
-        "think_close":  think_close_hs.unsqueeze(0) if think_close_hs is not None else None,
-        "output_early": pad_buf(output_early_buf),
-        "output_late":  output_late_snapshot,
-        "n_think_blocks": n_think_blocks,
-        "secondary_think_positions": secondary_think_positions,
+        "think_early":  _pad_buf(s_think_early_buf),
+        "think_late":   s_think_late_snap[0],
+        "think_close":  s_think_close_hs[0].unsqueeze(0) if s_think_close_hs[0] is not None else None,
+        "output_early": _pad_buf(s_output_early_buf),
+        "output_late":  _pad_dq(s_output_late_dq),
+        "n_think_blocks": s_n_think_blocks[0],
+        "secondary_think_positions": s_secondary_positions,
     }
 
 

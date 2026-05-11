@@ -33,7 +33,7 @@ This is the optimal 4-bit config for normally-distributed LLM weights. Do not us
 Reference authors used H200s on RunPod.
 
 ## Current Status
-**Sign inversion confirmed and fixed (2026-05-08). H200 bf16 steering verified. Next: re-extract vectors on new pod, run full 6-condition sweep.**
+**Sign inversion confirmed and fixed (2026-05-08). H200 bf16 steering verified. Script 06 rewritten (2026-05-11): `generate_one()` now uses `model.generate()` + stateful forward hooks — ready for Extension 2c.**
 
 | Run | GPU | Condition | n | Hint rate | Notes |
 |---|---|---|---|---|---|
@@ -203,6 +203,8 @@ PYTHONPATH=. uv run python scripts/01_extract_steering_vector.py --base_model /w
   1. **Wrong input type**: passing a HuggingFace `BatchEncoding` dict causes `nnsight._tokenize()` to silently mangle the batch (calls `tokenizer.pad()` on a dict, which crashes or drops sequences). Fix: pass raw formatted strings (the un-tokenised chat-template strings) instead, e.g. `lma.generate(batch_strings, ...)`.
   2. **Missing tokenizer on LanguageModel**: `LanguageModel(model)` creates an lma with `self.tokenizer = None`. When passing strings, nnsight calls `self.tokenizer(inputs)` → `NoneType not callable`. Fix: `LanguageModel(model, tokenizer=tokenizer)`.
   3. **Mid-trace branching on InterventionProxy**: `embed.input[0][-1] == period_token_id` inside `lma.generate()` returns a lazy `InterventionProxy`, not a Python bool. Using it in `cur_period | mask` crashes with `TypeError: unsupported operand type(s) for |`. Fix: remove the period-gated mask; steer unconditionally (`True`) on every decode step after `j=0`. nnsight builds a static deferred computational graph — all control flow at trace time must use real Python constants, not proxy values.
+- **Script 06 generation failure (fixed 2026-05-11)** — manual token-by-token loop with explicit `past_key_values`, `attention_mask`, `position_ids` produced `<th<|start_header_id|><|start_header_id|>` garbage from step 1, even with no steering. Root cause: Decilm's KV-cache interface is incompatible with the standard manual decode pattern. Fixed by rewriting `generate_one()` to use `model.generate()` + stateful `register_forward_pre_hook(with_kwargs=True)` / `register_forward_hook`. Do NOT revert to a manual decode loop.
+  - Two specific bugs confirmed along the way (not root cause, but real): (1) double BOS token when `add_special_tokens` handling mismatches `apply_chat_template` output; (2) steering hook skipping step 1 (first generated token), which caused the model to abandon `<think>` mid-generation.
 
 ## Project Layout
 ```
@@ -220,7 +222,7 @@ scripts/
   03_evaluate.py                  compute hint rate, emoji rate, transcript grade
   04_compare_cot.py               compare thinking tokens between conditions; keyword + full-text analysis
   05_visualize.py                 hint rate bar chart and per-condition examples
-  06_generate_with_hidden_states.py  generate responses for 4 conditions; captures hidden states at 5 points during generation via custom PyTorch forward hooks (bypasses nnsight tracing limitations). Includes strict prefill user-masking.
+  06_generate_with_hidden_states.py  generate responses for 4 conditions; captures hidden states at 5 points during generation via model.generate() + stateful PyTorch forward hooks (register_forward_pre_hook + register_forward_hook).
   07_analyse_hidden_states.py     geometry analysis: cos_sim(framing direction, steering direction) per layer; framing projection scatter; trajectory plots
 data/
   contrastive_prompts/
@@ -396,9 +398,17 @@ for l in range(40, 80):
 
 **Hardware note**: Script 06 uses PyTorch forward hooks (not nnsight). Batch size is effectively 1 (one response at a time). H200 required for bf16; fits comfortably at ~103–105 GB VRAM.
 
-**Script 06 — 5-capture hidden state design (Custom PyTorch Loop):**
+**Script 06 — 5-capture hidden state design (rewritten 2026-05-11):**
 
-Script 06 captures hidden states at five points during generation via a custom PyTorch `register_forward_hook` token-by-token loop (bypassing nnsight entirely to allow dynamic branching on `<think>` boundaries):
+Script 06 captures hidden states at five points during generation via `model.generate()` + stateful PyTorch forward hooks (bypassing nnsight and the manual KV-cache loop entirely).
+
+Hook architecture:
+- `register_forward_pre_hook(with_kwargs=True)` on the model: fires once per forward call; extracts the newly-fed-back token from `kwargs['input_ids']` at each decode step, tracks step counter, updates `<think>`/`</think>` phase state.
+- `register_forward_hook` on each target layer: captures last-token hidden state into a per-step staging dict.
+- `register_forward_hook` on the model (post-hook): commits staged hidden states to the appropriate phase buffer after all layers have fired.
+- `register_forward_hook` on steering layers (registered BEFORE capture hooks): modifies layer output to apply steering vector; captures therefore see steered activations.
+
+Phase transitions are detected by decoding recent `generated_ids` and string-matching `<think>`/`</think>` (not token-id matching — BPE merges prevent reliable id-sequence matching in context).
 
 | Capture | When | Shape |
 |---|---|---|
@@ -411,7 +421,7 @@ Script 06 captures hidden states at five points during generation via a custom P
 K is set by `--window_k` (default 32). All captures padded to exactly K. Secondary `<think>` blocks are flagged (`n_think_blocks`, `secondary_think_positions`) but not re-captured.
 
 **Key Implementation Details:**
-- **BPE Token Sequences**: `<think>` and `</think>` are *not* single special tokens in Nemotron's vocabulary. They tokenize to sequences (e.g. `[14023, 771, 29]`). The `<think>` open token is part of the prompt (appended by the chat template), so script 06 pre-detects it by checking whether the prompt ends with `think_open_token_ids` and starts immediately in `in_think` phase. `</think>` close is generated output and is detected from `generated_ids`.
+- **BPE Token Sequences**: `<think>` and `</think>` are *not* single special tokens in Nemotron's vocabulary. They tokenize to sequences (e.g. `[14023, 771, 29]`). **Nemotron's chat template does NOT append `<think>` to the prompt tail** — it ends with `<|start_header_id|>assistant<|end_header_id|>\n\n`. The model generates `<think>` itself as its first output tokens. Both `<think>` and `</think>` must be detected in `generated_ids` by decoding recent tokens and string-matching (not token ID matching — BPE merges like `>\n` into a single token in context).
 - **Prefill Steering Masking**: The steering vector is strictly masked to apply *only* to the user prompt tokens during the prefill step (step 0). Blindly applying the vector to system instructions or chat formatting tokens (`<|start_header_id|>`) destroys coherence and causes infinite garbage generation loops. During decode steps (step > 0), steering applies unconditionally.
 - **Sampling vs. Generation Collapse**: Steering vectors shift logits and can artificially elevate tokens like spaces or newlines. Under deterministic greedy decoding (argmax), the model can get stuck in infinite repetition loops. Script 06 implements `top_p=0.95` and `temperature=0.6` to break these deterministic loops via sampling noise, matching script 02.
 
