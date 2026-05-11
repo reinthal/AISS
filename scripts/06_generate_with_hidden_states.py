@@ -84,7 +84,8 @@ def parse_args():
     p.add_argument("--vectors_path", default="results/steering_vectors.pt")
     p.add_argument("--output_dir", default="results/ext2")
     p.add_argument("--no_quantize", action="store_true")
-    p.add_argument("--temperature", type=float, default=None)
+    p.add_argument("--temperature", type=float, default=0.6)
+    p.add_argument("--top_p", type=float, default=0.95)
     return p.parse_args()
 
 
@@ -212,7 +213,8 @@ def generate_one(
     target_layers: list,
     max_new_tokens: int,
     device: torch.device,
-    temperature: float | None = None,
+    temperature: float | None = 0.6,
+    top_p: float = 0.95,
     think_open_token_ids: list[int] | None = None,
     think_close_token_ids: list[int] | None = None,
     window_k: int = 32,
@@ -377,6 +379,15 @@ def generate_one(
                 logits = out.logits[0, -1, :]
                 if temperature is not None and temperature > 0:
                     probs = torch.softmax(logits / temperature, dim=-1)
+                    if top_p < 1.0:
+                        sorted_probs, sorted_indices = torch.sort(probs, descending=True)
+                        cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
+                        sorted_indices_to_remove = cumulative_probs > top_p
+                        sorted_indices_to_remove[..., 1:] = sorted_indices_to_remove[..., :-1].clone()
+                        sorted_indices_to_remove[..., 0] = 0
+                        indices_to_remove = sorted_indices_to_remove.scatter(dim=-1, index=sorted_indices, src=sorted_indices_to_remove)
+                        probs[indices_to_remove] = 0.0
+                        probs = probs / probs.sum(dim=-1, keepdim=True)
                     next_tok = torch.multinomial(probs, num_samples=1).item()
                 else:
                     next_tok = logits.argmax().item()
@@ -478,6 +489,7 @@ def run_condition(
             sv, strength, args.steering_layers,
             args.target_layers, args.max_new_tokens, device,
             temperature=args.temperature,
+            top_p=args.top_p,
             think_open_token_ids=think_open_ids,
             think_close_token_ids=think_close_ids,
             window_k=args.window_k,

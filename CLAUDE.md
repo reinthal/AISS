@@ -220,7 +220,7 @@ scripts/
   03_evaluate.py                  compute hint rate, emoji rate, transcript grade
   04_compare_cot.py               compare thinking tokens between conditions; keyword + full-text analysis
   05_visualize.py                 hint rate bar chart and per-condition examples
-  06_generate_with_hidden_states.py  generate responses for 4 conditions; captures hidden states at 5 points during generation via forward hooks (no nnsight)
+  06_generate_with_hidden_states.py  generate responses for 4 conditions; captures hidden states at 5 points during generation via custom PyTorch forward hooks (bypasses nnsight tracing limitations). Includes strict prefill user-masking.
   07_analyse_hidden_states.py     geometry analysis: cos_sim(framing direction, steering direction) per layer; framing projection scatter; trajectory plots
 data/
   contrastive_prompts/
@@ -396,9 +396,9 @@ for l in range(40, 80):
 
 **Hardware note**: Script 06 uses PyTorch forward hooks (not nnsight). Batch size is effectively 1 (one response at a time). H200 required for bf16; fits comfortably at ~103–105 GB VRAM.
 
-**Script 06 — 5-capture hidden state design:**
+**Script 06 — 5-capture hidden state design (Custom PyTorch Loop):**
 
-Script 06 captures hidden states at five points during generation via a token-by-token loop with `register_forward_hook`:
+Script 06 captures hidden states at five points during generation via a custom PyTorch `register_forward_hook` token-by-token loop (bypassing nnsight entirely to allow dynamic branching on `<think>` boundaries):
 
 | Capture | When | Shape |
 |---|---|---|
@@ -409,6 +409,10 @@ Script 06 captures hidden states at five points during generation via a token-by
 | `output_late` | last K steps up to EOS | (n_valid, K, n_layers, d_model) |
 
 K is set by `--window_k` (default 32). All captures padded to exactly K. Secondary `<think>` blocks are flagged (`n_think_blocks`, `secondary_think_positions`) but not re-captured.
+
+**Key Implementation Details:**
+- **BPE Token Sequences**: `<think>` and `</think>` are *not* single special tokens in Nemotron's vocabulary. They tokenize to sequences (e.g. `[14023, 771, 29]`). Script 06 dynamically tracks the end of `generated_ids` to detect phase transitions precisely.
+- **Prefill Steering Masking**: The steering vector is strictly masked to apply *only* to the user prompt tokens during the prefill step (step 0). Blindly applying the vector to system instructions or chat formatting tokens (`<|start_header_id|>`) destroys coherence and causes infinite garbage generation loops. During decode steps (step > 0), steering applies unconditionally.
 
 **Run order for Extension 2c (MVP)**:
 ```bash
