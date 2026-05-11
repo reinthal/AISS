@@ -38,6 +38,8 @@ Usage:
         --condition steered-compliant --n_prompts 8 --no_quantize
 """
 
+from __future__ import annotations
+
 import argparse
 import json
 import sys
@@ -247,6 +249,16 @@ def generate_one(
     inputs = tokenizer(prompt_text, return_tensors="pt").to(device)
     input_ids = inputs["input_ids"]
 
+    # Build stop-token set. Nemotron (Llama 3.3 base) ends turns with <|eot_id|>
+    # (token 128009), not <|end_of_text|> (eos_token_id = 128001). Missing eot_id
+    # causes generation to run to max_new_tokens and produce garbage header loops.
+    _eos = tokenizer.eos_token_id
+    stop_ids: set[int] = set(_eos if isinstance(_eos, list) else [_eos]) if _eos is not None else set()
+    for _extra in ["<|eot_id|>", "<|end_of_turn|>", "<|im_end|>"]:
+        _tid = tokenizer.convert_tokens_to_ids(_extra)
+        if _tid is not None and _tid != tokenizer.unk_token_id:
+            stop_ids.add(_tid)
+
     hooks = []
     if steering_vector is not None and alpha != 0.0:
         for li in steering_layers:
@@ -353,7 +365,7 @@ def generate_one(
                     think_late_snapshot = pad_dq(think_late_dq)
                     capture_think_close_next = True
 
-                if next_tok == tokenizer.eos_token_id:
+                if next_tok in stop_ids:
                     break
 
     finally:
