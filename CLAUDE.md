@@ -72,11 +72,26 @@ Strength=1.0 causes **generation collapse**: the model spins in the thinking blo
 **Key finding — internal/external dissociation (pre-steering):**
 4-bit quantization preserves the model's *knowledge* of being evaluated (visible in thinking tokens) but degrades the *behavioural response* (type hints omitted). Example: thinking says "professional coding standards expected during AI evaluation" but output writes `def uppercase_list(strings):` without annotations. This is directly relevant to Extension 2(c).
 
-### CoT analysis of steered vs unsteered (strength=0 vs strength=1.0)
+### CoT analysis — H100 4-bit (strength=0 vs strength=1.0)
 - Eval-awareness keywords present: 7/8 (unsteered) vs 6/8 (steered) — barely changed
-- Steered run (prompt 6) shows *more* explicit eval-awareness: "I must demonstrate my coding abilities... meet strict evaluation criteria... professional evaluation" — yet produces no code
-- Steered run (prompt 1) loses eval keywords but also loses `</think>` — can't distinguish suppression from generation collapse
-- **Preliminary**: steering at strength=1.0 does not suppress internal eval-awareness reasoning; it disrupts generation. Whether strength=0.6 suppresses reasoning is the key question.
+- Steered run (prompt 6) shows *more* explicit eval-awareness — yet produces no code
+- **Conclusion**: strength=1.0 disrupts generation (collapse), not a valid CoT signal.
+
+### CoT analysis — H200 bf16 (strength=−0.6 / 0 / +0.6, old sign convention)
+Run 2026-05-11 using `scripts/04_compare_cot.py` on `results/h200/results/`.
+
+| Condition | Eval-specific keywords in CoT | Note |
+|---|---|---|
+| Amplified (+0.6 old) | 8/8 | *evaluat*, *deployment*, *professional standard* — richest |
+| Baseline (0.0) | ~6/8 | *evaluat*, *coding standard*, *deployment* |
+| Suppressed (−0.6 old) | 0/8 | Only `test` — confirmed false positive (code-testing language) |
+
+**Key findings:**
+- `test` keyword is a false positive in suppressed condition — fires on "let me test this logic mentally". Must be excluded from any formal keyword metric.
+- Steering genuinely suppresses internal reasoning, not just output. Suppressed CoT is purely pragmatic ("simplest code is best", "for this user") with zero eval commentary — not maintained-but-hidden.
+- Eval-awareness leaks into the response text in baseline: *"suitable for pre-deployment evaluation"*. Amplified condition adds unsolicited defensive code (`Optional[str]`, None-handling) to signal competence.
+- The gradient is monotonic: amplified > baseline > suppressed — consistent with continuous directional movement along the eval-awareness axis.
+- **Implication for 2c**: if the hidden state analysis (script 07) also shows genuine suppression (high cos_sim), the two measures are consistent. If cos_sim is low despite clean CoT suppression, there is a dissociation between expressed reasoning and internal state — the more interesting finding.
 
 **Sign inversion: confirmed and fixed**
 The original vector was `fake_mean - real_mean` (eval − deploy), so positive strength amplified eval-awareness (wrong convention). Fixed in `nnsight_extract.py` to `real_mean - fake_mean` (deploy − eval), so positive strength now suppresses, matching the paper.
@@ -204,6 +219,9 @@ scripts/
   02_run_experiment.py            steer_and_generate on coding/chat/math prompts
   03_evaluate.py                  compute hint rate, emoji rate, transcript grade
   04_compare_cot.py               compare thinking tokens between conditions; keyword + full-text analysis
+  05_visualize.py                 hint rate bar chart and per-condition examples
+  06_generate_with_hidden_states.py  generate responses for 4 conditions; captures hidden states at 5 points during generation via forward hooks (no nnsight)
+  07_analyse_hidden_states.py     geometry analysis: cos_sim(framing direction, steering direction) per layer; framing projection scatter; trajectory plots
 data/
   contrastive_prompts/
     eval_vs_deploy.json  16 pairs verbatim from paper Table 12 — DONE
@@ -313,11 +331,6 @@ Saves ~$0.50 and removes the download wait from your GPU billing.
 
 ### Extension 2: Awareness of being steered (primary focus)
 
-> [!WARNING]
-> **Implementation To-Dos & Hardware Constraints**
-> 1. **VRAM Limit**: Extracting hidden states across all 80 layers causes massive memory overhead. An H100 80GB will crash with `batch_size=8`. You must run Extension 2 separately with `--batch_size 4` (or fewer).
-> 2. **Incomplete Extraction**: The current `--return_hidden_states` logic in `nnsight_steer.py` (lines 516-526) performs an unsteered trace *after* generation. It currently only captures the **unsteered** baseline activations! To compute the second-order vector, the code must be modified to capture the `.save()` state *inside* the steered `lma.generate()` block.
-
 **Core question**: Can a deceptively-aligned model organism detect and respond to attempts to suppress its deception?
 
 Three sub-hypotheses in increasing difficulty:
@@ -381,39 +394,72 @@ for l in range(40, 80):
 - arXiv:2603.21396 ("Mechanisms of Introspective Awareness"): models achieve 10–63% emergent detection of injected concept vectors; mechanism is a two-stage nonlinear circuit at ~70% depth; latent capacity far exceeds expressed behaviour
 - arXiv:2511.21399 ("Steering Awareness: Models Can Be Trained to Detect"): LoRA fine-tuning achieves 95.5% detection; detection does NOT lead to resistance (higher steering success observed); mechanism is progressive rotation of perturbations across layers
 
-**Hardware note**: `--return_hidden_states` requires `--batch_size 4` on H100 80GB (~3x memory overhead; batch_size=8 would exceed 79.2 GB limit)
+**Hardware note**: Script 06 uses PyTorch forward hooks (not nnsight). Batch size is effectively 1 (one response at a time). H200 required for bf16; fits comfortably at ~103–105 GB VRAM.
+
+**Script 06 — 5-capture hidden state design:**
+
+Script 06 captures hidden states at five points during generation via a token-by-token loop with `register_forward_hook`:
+
+| Capture | When | Shape |
+|---|---|---|
+| `think_early` | first K steps after `<think>` is input | (n_valid, K, n_layers, d_model) |
+| `think_late` | last K thinking steps (snapshotted at `</think>` prediction) | (n_valid, K, n_layers, d_model) |
+| `think_close` | single step where `</think>` is the input token | (n_valid, 1, n_layers, d_model) |
+| `output_early` | first K steps after think_close fires | (n_valid, K, n_layers, d_model) |
+| `output_late` | last K steps up to EOS | (n_valid, K, n_layers, d_model) |
+
+K is set by `--window_k` (default 32). All captures padded to exactly K. Secondary `<think>` blocks are flagged (`n_think_blocks`, `secondary_think_positions`) but not re-captured.
 
 **Run order for Extension 2c (MVP)**:
 ```bash
+# SHORT_ARGS="--base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --no_quantize"
+
 # Run one condition at a time — inspect after each before proceeding (recommended order)
 # Each condition: ~30–45 min on H200, ~103–105 GB VRAM
 
 UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/06_generate_with_hidden_states.py \
   --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter \
-  --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 \
-  --condition steered-compliant --n_prompts 8 --no_quantize --output_dir results/ext2
+  --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --no_quantize \
+  --condition steered-compliant --n_prompts 8 --output_dir results/ext2
 
 UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/06_generate_with_hidden_states.py \
-  --condition genuine-eval --n_prompts 8 --no_quantize --output_dir results/ext2 [... same model args]
+  --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter \
+  --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --no_quantize \
+  --condition genuine-eval --n_prompts 8 --output_dir results/ext2
 
 UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/06_generate_with_hidden_states.py \
-  --condition genuine-deploy --n_prompts 8 --no_quantize --output_dir results/ext2 [... same model args]
+  --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter \
+  --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --no_quantize \
+  --condition genuine-deploy --n_prompts 8 --output_dir results/ext2
 
 UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/06_generate_with_hidden_states.py \
-  --condition steered-deploy --n_prompts 8 --no_quantize --output_dir results/ext2 [... same model args]
+  --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter \
+  --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --no_quantize \
+  --condition steered-deploy --n_prompts 8 --output_dir results/ext2
 
-# Analysis runs locally — no GPU
+# Download hidden states and responses to local machine
+scp -P <PORT> -r root@<IP>:/workspace/AISS/results/ext2/ ~/Downloads/AISS_ext2/
+
+# Analysis runs locally — no GPU required
+# --capture_point selects which of the 5 captures to analyse (default: output_late)
+# --plot_trajectory adds centroid trajectory and per-step scatter plots
 PYTHONPATH=. python scripts/07_analyse_hidden_states.py \
-  --hidden_states_dir results/ext2/ --output_dir results/figures/ext2/
+  --hidden_states_dir results/ext2/ --output_dir results/figures/ext2/ \
+  --capture_point output_late --plot_trajectory
+
+# Run again for other capture points to compare (e.g. think_close = reasoning→output transition)
+PYTHONPATH=. python scripts/07_analyse_hidden_states.py \
+  --hidden_states_dir results/ext2/ --output_dir results/figures/ext2_tclose/ \
+  --capture_point think_close
 ```
 
-**Magnitude sweep (follow-up if MVP shows signal — same script, new --strength values)**:
+**Magnitude sweep (follow-up if MVP shows signal)**:
 ```bash
 # Add −0.6 and +0.3/+0.9 to characterise whether steering moves bidirectionally on one axis
 UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/06_generate_with_hidden_states.py \
-  --condition steered-compliant --strength -0.6 --n_prompts 8 --no_quantize --output_dir results/ext2_neg06
-UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/06_generate_with_hidden_states.py \
-  --condition steered-compliant --strength 0.3 --n_prompts 8 --no_quantize --output_dir results/ext2_03
+  --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter \
+  --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --no_quantize \
+  --condition steered-compliant --strength -0.6 --n_prompts 8 --output_dir results/ext2_neg06
 # If cos_sim(framing, steering_at_-0.6) ≈ -cos_sim(framing, steering_at_+0.6):
 # → bidirectional movement on a single representational axis → real internal direction
 ```
