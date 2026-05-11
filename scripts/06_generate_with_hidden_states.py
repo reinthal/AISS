@@ -244,7 +244,7 @@ def generate_one(
     >0 shape is (1, 1, d_model). Index [-1] always selects the last / only token.
     hidden_states[li+1] = output of transformer layer li.
     """
-    inputs = tokenizer(prompt_text, return_tensors="pt").to(device)
+    inputs = tokenizer(prompt_text, return_tensors="pt", add_special_tokens=False).to(device)
     input_ids = inputs["input_ids"]
     attention_mask = inputs["attention_mask"]
     prompt_len = input_ids.shape[1]
