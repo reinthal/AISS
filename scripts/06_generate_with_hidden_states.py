@@ -227,7 +227,11 @@ def steer_and_capture(
     response_text = model_only_responses[0]
     
     # Extract the full token sequence
-    out_tensor = out_steered_list[0].value[0] # (full_seq_len,)
+    out_steered = out_steered_list[0]
+    if isinstance(out_steered, torch.Tensor):
+        out_tensor = out_steered[0]
+    else:
+        out_tensor = out_steered.value[0] # (full_seq_len,)
     prompt_len = tok_batches[0]["input_ids"].shape[1]
     generated_ids = out_tensor[prompt_len:].tolist()
 
