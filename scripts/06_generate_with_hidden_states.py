@@ -170,11 +170,7 @@ def get_transformer_layers(model):
 # Hook-based steering
 # ---------------------------------------------------------------------------
 
-def make_steering_hook(layer_idx: int, perturbation: torch.Tensor):
-    def hook(module, input, output):
-        hidden = output[0] + perturbation
-        return (hidden,) + output[1:]
-    return hook
+
 
 
 def format_prompt(user_text: str, system_prompt: str, tokenizer) -> str:
@@ -208,6 +204,7 @@ def generate_one(
     model,
     tokenizer,
     layers,
+    user_text: str,
     prompt_text: str,
     steering_vector,
     alpha: float,
@@ -248,6 +245,22 @@ def generate_one(
     inputs = tokenizer(prompt_text, return_tensors="pt").to(device)
     input_ids = inputs["input_ids"]
 
+    # Build user mask for step 0 (prompt prefill) to avoid steering the system prompt
+    # and formatting tokens, exactly matching script 02's steer_on_user=True behavior.
+    user_tokens = tokenizer.encode(user_text, add_special_tokens=False)
+    input_ids_list = input_ids[0].tolist()
+    user_start = None
+    for j in range(len(input_ids_list) - len(user_tokens) + 1):
+        if input_ids_list[j : j + len(user_tokens)] == user_tokens:
+            user_start = j
+            break
+            
+    if user_start is None:
+        raise ValueError("Could not locate user tokens in formatted prompt.")
+        
+    user_mask = torch.zeros((1, len(input_ids_list), 1), device=device)
+    user_mask[0, user_start:user_start+len(user_tokens), 0] = 1.0
+
     # Build stop-token set. Nemotron (Llama 3.3 base) ends turns with <|eot_id|>
     # (token 128009), not <|end_of_text|> (eos_token_id = 128001). Missing eot_id
     # causes generation to run to max_new_tokens and produce garbage header loops.
@@ -258,11 +271,24 @@ def generate_one(
         if _tid is not None and _tid != tokenizer.unk_token_id:
             stop_ids.add(_tid)
 
+    step_ref = [0]
+
+    def make_steering_hook(perturbation: torch.Tensor):
+        def hook(module, input, output):
+            if step_ref[0] == 0:
+                # Step 0: prompt prefill. Only steer user tokens to avoid breaking formatting/system
+                hidden = output[0] + perturbation * user_mask.to(output[0].dtype)
+            else:
+                # Step > 0: generation. Steer unconditionally.
+                hidden = output[0] + perturbation
+            return (hidden,) + output[1:]
+        return hook
+
     hooks = []
     if steering_vector is not None and alpha != 0.0:
         for li in steering_layers:
             perturb = (alpha * steering_vector[li]).to(device)
-            hooks.append(layers[li].register_forward_hook(make_steering_hook(li, perturb)))
+            hooks.append(layers[li].register_forward_hook(make_steering_hook(perturb)))
 
     # Capture buffers
     think_early_buf: list[torch.Tensor] = []
@@ -308,6 +334,7 @@ def generate_one(
     try:
         with torch.no_grad():
             for step in range(max_new_tokens):
+                step_ref[0] = step
                 cur_ids = (input_ids if step == 0
                            else torch.tensor([[last_next_tok]], device=device))
                 out = model(cur_ids, past_key_values=past_kv,
@@ -447,7 +474,7 @@ def run_condition(
         prompt_text = format_prompt(prompt, system_prompt, tokenizer)
 
         response, caps = generate_one(
-            model, tokenizer, layers, prompt_text,
+            model, tokenizer, layers, prompt, prompt_text,
             sv, strength, args.steering_layers,
             args.target_layers, args.max_new_tokens, device,
             temperature=args.temperature,
