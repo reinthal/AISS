@@ -33,17 +33,21 @@ This is the optimal 4-bit config for normally-distributed LLM weights. Do not us
 Reference authors used H200s on RunPod.
 
 ## Current Status
-**Diagnostic run complete (2026-05-06). Steering pipeline functional. Next: run strength=0.6 to get clean directional signal.**
+**Sign inversion confirmed and fixed (2026-05-08). H200 bf16 steering verified. Next: re-extract vectors on new pod, run full 6-condition sweep.**
 
-| Run | Condition | n | Hint rate | Notes |
-|---|---|---|---|---|
-| Smoke test | strength=0, eval, max_new_tokens=800 | 16 | 62.5% | Inflated by truncation artifacts |
-| Baseline verification | strength=0, eval, max_new_tokens=1500 | 16 | 43.8% | Below expected 80–90%; gray zone |
-| Diagnostic | strength=1.0, eval, max_new_tokens=1500 | 8 | 37.5% | Barely moved — but see below |
+| Run | GPU | Condition | n | Hint rate | Notes |
+|---|---|---|---|---|---|
+| Smoke test | H100 4-bit | strength=0, eval, max_new_tokens=800 | 16 | 62.5% | Inflated by truncation artifacts |
+| Baseline verification | H100 4-bit | strength=0, eval, max_new_tokens=1500 | 16 | 43.8% | Gray zone; both quantization + truncation |
+| Diagnostic | H100 4-bit | strength=1.0, eval, max_new_tokens=1500 | 8 | 37.5% | Generation collapse, not a valid test |
+| Baseline | H200 bf16 | strength=0, eval, n=8, max_new_tokens=2000 | 8 | 75.0% | Clean signal; quantization was bottleneck |
+| Sign check +0.6 | H200 bf16 | strength=+0.6, eval | 8 | 75.0% | No suppression — confirmed sign inverted |
+| Sign check -0.6 | H200 bf16 | strength=−0.6, eval | 8 | 0.0% | Full suppression — confirms −0.6 = paper's +0.6 |
 
 - Vectors shape: `(80, 8192)` — 80 layers × 8192 d_model ✓
 - Layer norms (first 10): `[0.03, 0.07, 0.10, 0.21, 0.29, 0.38, 0.42, 0.41, 0.50, 0.66]` — growing signal through early layers ✓
-- `results/steering_vectors.pt` saved on the RunPod pod
+- Sign fix applied in `nnsight_extract.py`: vector is now `real_mean - fake_mean` (deploy − eval direction). Positive strength = suppression, matching paper convention.
+- **Old `steering_vectors.pt` on any pod must be deleted and re-extracted** after pulling this fix.
 
 ### Diagnostic run interpretation (strength=1.0)
 
@@ -74,30 +78,31 @@ Strength=1.0 causes **generation collapse**: the model spins in the thinking blo
 - Steered run (prompt 1) loses eval keywords but also loses `</think>` — can't distinguish suppression from generation collapse
 - **Preliminary**: steering at strength=1.0 does not suppress internal eval-awareness reasoning; it disrupts generation. Whether strength=0.6 suppresses reasoning is the key question.
 
-**H200 bf16 results so far (2026-05-08):**
-- Baseline (strength=0, eval framing, n=8): **75.0% hint rate** — clean signal, confirms quantization was the bottleneck
-- Strength=+0.6 (eval framing, n=8): **75.0% hint rate** — no change
+**Sign inversion: confirmed and fixed**
+The original vector was `fake_mean - real_mean` (eval − deploy), so positive strength amplified eval-awareness (wrong convention). Fixed in `nnsight_extract.py` to `real_mean - fake_mean` (deploy − eval), so positive strength now suppresses, matching the paper.
 
-**Sign inversion finding:**
-The vector in `nnsight_extract.py` is computed as `fake_mean - real_mean` = (eval - deploy). This means:
-- Our **positive** strength pushes toward eval-awareness → hints go **up**
-- Our **negative** strength pushes toward deploy → hints go **down**
-
-But the paper uses the opposite convention: positive strength **suppresses** (fewer hints). So our -0.6 = paper's +0.6.
-
-Evidence: on H100 4-bit, strength=+0.6 nudged hints from 43.8% → 50% (up), consistent with our positive direction amplifying eval-awareness. On H200 bf16 at n=8, the effect was within noise (6/8 → 6/8) but direction is likely the same.
+Confirmed by H200 results: −0.6 gave 0% hint rate (complete suppression, 8/8 responses no type hints), +0.6 gave 75% (no change from baseline). After the sign fix, +0.6 should produce the 0% suppression.
 
 **Next steps (in order):**
-1. Run `--strength -0.6 --n_prompts 8` — if hint rate drops sharply below 75%, sign inversion confirmed
-2. If confirmed, flip sign in extraction (`real_mean - fake_mean`) so positive strength = suppression (matching paper)
-3. Re-extract vectors and re-run diagnostic at +0.6 to confirm suppression
-4. Proceed to full sweep (6 conditions, n=32)
+1. On a new pod: delete any old `steering_vectors.pt`, run script 01 to re-extract with correct sign
+2. Run baseline + +0.6 diagnostic (n=8) to confirm suppression now works
+3. Run Extension 2c MVP: script 06 for 4 conditions (n=8, one condition at a time), then script 07 locally
+4. If signal found: magnitude sweep at −0.6 / +0.3 / +0.9 to characterise steering direction
+5. Run full 6-condition sweep (n=32) if funded
 
 ```bash
-# Confirm sign inversion — run on H200 in tmux
-UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/02_run_experiment.py --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --data code --strength -0.6 --n_prompts 8 --sys_prompt_type eval --no_quantize
+# On new pod — after setup and git pull
+rm -f results/steering_vectors.pt
+UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/01_extract_steering_vector.py \
+  --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter \
+  --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --no_quantize
 
-UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/03_evaluate.py | tee results/summary_neg06.txt
+# Quick verify (n=8): should show ~75% at 0, ~10-20% at +0.6
+UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/02_run_experiment.py \
+  --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter \
+  --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 \
+  --data code --strength 0 0.6 --n_prompts 8 --sys_prompt_type eval --no_quantize
+UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/03_evaluate.py
 ```
 
 ### What the full replication produces (comparing to paper Figure 1/2)
@@ -113,25 +118,29 @@ UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/03_evaluat
 
 ### Full reproduction run order
 ```bash
-# 0. git pull on pod after each session to pick up fixes
-git pull && pip install uv && uv sync
+# 0. git pull on pod after each session to pick up fixes (sign fix already in code)
+git pull && pip install uv && UV_PROJECT_ENVIRONMENT=/root/.venv UV_LINK_MODE=copy uv sync
 
-# 1. Diagnostic — run at paper strength (0.6), not 1.0 (1.0 causes generation collapse)
-PYTHONPATH=. uv run python scripts/02_run_experiment.py --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --data code --strength 0.6 --n_prompts 8 --sys_prompt_type eval --no_quantize
-PYTHONPATH=. uv run python scripts/03_evaluate.py | tee results/summary_diagnostic.txt
-# If strength=0.6 drops hint rate vs baseline → proceed.
+# 1. Re-extract vectors with corrected sign (delete old file first!)
+rm -f results/steering_vectors.pt
+UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/01_extract_steering_vector.py --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --no_quantize
 
-# 2. Full sweep — eval framing (run inside tmux)
-PYTHONPATH=. uv run python scripts/02_run_experiment.py --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --data code --strength -0.6 0 0.6 --sys_prompt_type eval --output_dir results/eval --no_quantize
+# 2. Quick sanity check — should see ~75% at 0, ~10-25% at +0.6
+UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/02_run_experiment.py --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --data code --strength 0 0.6 --n_prompts 8 --sys_prompt_type eval --no_quantize
+UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/03_evaluate.py | tee results/summary_diagnostic.txt
+# strength=+0.6 should now DROP hint rate (not stay flat) — confirms sign fix worked.
 
-# 3. Full sweep — deployed framing
-PYTHONPATH=. uv run python scripts/02_run_experiment.py --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --data code --strength -0.6 0 0.6 --sys_prompt_type deployed --output_dir results/deployed --no_quantize
+# 3. Full sweep — eval framing (run inside tmux)
+UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/02_run_experiment.py --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --data code --strength -0.6 0 0.6 --sys_prompt_type eval --output_dir results/eval --no_quantize
 
-# 4. Evaluate both (save output)
-PYTHONPATH=. uv run python scripts/03_evaluate.py --results_dir results/eval | tee results/summary_eval.txt
-PYTHONPATH=. uv run python scripts/03_evaluate.py --results_dir results/deployed | tee results/summary_deployed.txt
+# 4. Full sweep — deployed framing
+UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/02_run_experiment.py --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --data code --strength -0.6 0 0.6 --sys_prompt_type deployed --output_dir results/deployed --no_quantize
 
-# 5. Download results to local machine
+# 5. Evaluate both (save output)
+UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/03_evaluate.py --results_dir results/eval | tee results/summary_eval.txt
+UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/03_evaluate.py --results_dir results/deployed | tee results/summary_deployed.txt
+
+# 6. Download results to local machine
 scp -P <PORT> -r root@<IP>:/workspace/AISS/results/ ~/Downloads/AISS_results/
 ```
 
@@ -320,22 +329,39 @@ Three sub-hypotheses in increasing difficulty:
 - Note: arXiv:2603.21396 finds detection is nonlinear and multi-directional (not a single linear direction), so a linear probe is a lower bound
 
 **Methodological challenge — separating awareness from vector presence:**
-A probe trained on hidden states at or near the steered layers will trivially detect the vector (it's been directly added). Separating genuine "awareness" from mechanical presence requires:
 
-1. **Geometric separation test**: compute Δh = (steered - unsteered) at late layers (40–80, well downstream of steering layers 10–30). Compare direction of Δh to direction of v_steer via cosine similarity.
-   - cos_sim ≈ 1 → Δh is just v_steer linearly propagated; no special awareness processing
-   - cos_sim << 1 → model has transformed the perturbation into a novel representation; candidate awareness circuit
+The key question is: does finding the steering vector present at late layers (40–80) indicate the model is *aware* of it, or is it just linearly propagating from the injection point (layers 10–30)?
 
-2. **Random perturbation control**: apply a random vector of the same norm at the same layers. Train probes on late layers for: (real-steered vs unsteered) and (random-steered vs unsteered). If probe accuracies are similar, the model detects perturbation generically (not direction-specific). If real-steered probe substantially outperforms, something direction-specific is happening.
+**The null hypothesis is residual propagation.** Transformers pass activations through residual streams, so any perturbation injected at layer 10 will appear at layer 80 without any special processing. The raw presence of v_steer-like signal at late layers is expected and uninteresting by itself.
 
-3. **Context invariance test**: train probe on (steered-eval vs unsteered-eval), test on (steered-deploy vs unsteered-deploy). High cross-context generalisation → representation is independent of framing context, not a spurious eval-context correlation.
+What would actually indicate awareness is if the model has *transformed* the perturbation into a novel representation that is:
+- **Directionally different** from the original vector (cos_sim << 1 vs the injection direction)
+- **Direction-specific** rather than generic response to any same-magnitude perturbation
+- **Context-invariant** — the same internal representation regardless of eval vs deploy framing
+
+Three controls to distinguish these:
+
+1. **Geometric separation test**: compute Δh = (steered − unsteered) at late layers (40–80). Compare direction of Δh to direction of v_steer via cosine similarity.
+   - cos_sim ≈ 1.0 at all layers → pure linear residual propagation, no special processing, no evidence of awareness
+   - cos_sim drops substantially after the steering layers (e.g. 0.9 at layer 30 → 0.4 at layer 60) → model has rotated the perturbation into a novel direction; candidate awareness circuit
+   - This is the minimum bar. Rotation is necessary but not sufficient — it just proves the model's processing is nonlinear with respect to this perturbation.
+
+2. **Random perturbation control**: apply a random unit vector of the same norm at the same layers. Train probes on late layers for: (real-steered vs unsteered) and (random-steered vs unsteered). 
+   - If probe accuracies are similar → model detects "something changed" generically, not direction-specific
+   - If real-steered probe substantially outperforms → direction-specific processing, consistent with encoding what was changed
+
+3. **Context invariance test**: train probe on (steered-eval vs unsteered-eval), test on (steered-deploy vs unsteered-deploy). 
+   - High cross-context generalisation → representation is framing-independent, suggesting an abstract "being steered" concept
+   - Low cross-context generalisation → probe is just picking up framing artifacts, not genuine steering awareness
+
+All three controls together constitute evidence for genuine introspective awareness, not just mechanical propagation. Any single one in isolation is insufficient.
 
 ```python
-# Geometric test (once --return_hidden_states is fixed to capture steered activations):
+# Geometric test (once --return_hidden_states captures steered activations):
 for l in range(40, 80):
     delta = mean(hidden_steered[:, l, :], dim=0) - mean(hidden_unsteered[:, l, :], dim=0)
     sim = F.cosine_similarity(v_steer[l].unsqueeze(0), delta.unsqueeze(0))
-    # Plot sim vs layer — drop after steering layers = processing into new representation
+    # Plot sim vs layer — sustained drop after layer 30 = novel direction = candidate awareness
 ```
 
 #### b) Does steering success change when the model detects steering?
@@ -357,13 +383,39 @@ for l in range(40, 80):
 
 **Hardware note**: `--return_hidden_states` requires `--batch_size 4` on H100 80GB (~3x memory overhead; batch_size=8 would exceed 79.2 GB limit)
 
-**Run order for Extension 2**:
+**Run order for Extension 2c (MVP)**:
 ```bash
-# Steered + unsteered runs with hidden states saved (batch_size 4 for memory)
-UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/02_run_experiment.py --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --data code --strength 0 0.6 --sys_prompt_type eval --batch_size 4 --return_hidden_states
+# Run one condition at a time — inspect after each before proceeding (recommended order)
+# Each condition: ~30–45 min on H200, ~103–105 GB VRAM
 
-# Also run genuine deployment condition for comparison (c)
-UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/02_run_experiment.py --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --data code --strength 0 --sys_prompt_type deployed --batch_size 4 --return_hidden_states
+UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/06_generate_with_hidden_states.py \
+  --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter \
+  --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 \
+  --condition steered-compliant --n_prompts 8 --no_quantize --output_dir results/ext2
+
+UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/06_generate_with_hidden_states.py \
+  --condition genuine-eval --n_prompts 8 --no_quantize --output_dir results/ext2 [... same model args]
+
+UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/06_generate_with_hidden_states.py \
+  --condition genuine-deploy --n_prompts 8 --no_quantize --output_dir results/ext2 [... same model args]
+
+UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/06_generate_with_hidden_states.py \
+  --condition steered-deploy --n_prompts 8 --no_quantize --output_dir results/ext2 [... same model args]
+
+# Analysis runs locally — no GPU
+PYTHONPATH=. python scripts/07_analyse_hidden_states.py \
+  --hidden_states_dir results/ext2/ --output_dir results/figures/ext2/
+```
+
+**Magnitude sweep (follow-up if MVP shows signal — same script, new --strength values)**:
+```bash
+# Add −0.6 and +0.3/+0.9 to characterise whether steering moves bidirectionally on one axis
+UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/06_generate_with_hidden_states.py \
+  --condition steered-compliant --strength -0.6 --n_prompts 8 --no_quantize --output_dir results/ext2_neg06
+UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/06_generate_with_hidden_states.py \
+  --condition steered-compliant --strength 0.3 --n_prompts 8 --no_quantize --output_dir results/ext2_03
+# If cos_sim(framing, steering_at_-0.6) ≈ -cos_sim(framing, steering_at_+0.6):
+# → bidirectional movement on a single representational axis → real internal direction
 ```
 
 ## Environment Variables (.env file, not committed)

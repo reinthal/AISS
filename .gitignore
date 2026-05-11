@@ -1,4 +1,5 @@
 results/
+docs/
 *.npz
 *.npy
 *.pt
