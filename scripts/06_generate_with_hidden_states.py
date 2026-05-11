@@ -275,14 +275,6 @@ def generate_one(
         if _tid is not None and _tid != tokenizer.unk_token_id:
             stop_ids.add(_tid)
 
-    # Some chat templates append <think> as part of the generation prompt.
-    # Use decoded string to handle BPE context-dependent tokenization (e.g. '>\n' → token 397).
-    if think_open_token_ids is not None:
-        prompt_tail = tokenizer.decode(input_ids[0, -12:].tolist(), skip_special_tokens=False)
-        if '<think>' in prompt_tail:
-            phase = "in_think"
-            n_think_blocks = 1
-
     step_ref = [0]
 
     def make_steering_hook(perturbation: torch.Tensor):
@@ -315,6 +307,15 @@ def generate_one(
     capture_think_close_next = False
     n_think_blocks = 0
     secondary_think_positions: list[int] = []
+
+    # Some chat templates append <think> as part of the generation prompt.
+    # Use decoded string to handle BPE context-dependent tokenization (e.g. '>\n' → token 397).
+    # Must check AFTER initializing phase/n_think_blocks so we don't overwrite the result.
+    if think_open_token_ids is not None:
+        prompt_tail = tokenizer.decode(input_ids[0, -12:].tolist(), skip_special_tokens=False)
+        if '<think>' in prompt_tail:
+            phase = "in_think"
+            n_think_blocks = 1
 
     last_next_tok = None  # input token for step > 0
     past_kv = None
