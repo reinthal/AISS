@@ -185,20 +185,19 @@ def format_prompt(user_text: str, system_prompt: str, tokenizer) -> str:
     )
 
 
-def _get_single_token_id(tokenizer, text: str) -> int | None:
+def _get_token_sequence(tokenizer, text: str) -> list[int] | None:
     ids = tokenizer.encode(text, add_special_tokens=False)
-    if len(ids) == 1:
-        return ids[0]
-    print(f"WARNING: '{text}' tokenises to {len(ids)} tokens {ids} — capture for this token disabled.")
+    if len(ids) > 0:
+        return ids
     return None
 
 
-def get_think_open_token_id(tokenizer) -> int | None:
-    return _get_single_token_id(tokenizer, "<think>")
+def get_think_open_token_ids(tokenizer) -> list[int] | None:
+    return _get_token_sequence(tokenizer, "<think>")
 
 
-def get_think_close_token_id(tokenizer) -> int | None:
-    return _get_single_token_id(tokenizer, "</think>")
+def get_think_close_token_ids(tokenizer) -> list[int] | None:
+    return _get_token_sequence(tokenizer, "</think>")
 
 
 # ---------------------------------------------------------------------------
@@ -217,8 +216,8 @@ def generate_one(
     max_new_tokens: int,
     device: torch.device,
     temperature: float | None = None,
-    think_open_token_id: int | None = None,
-    think_close_token_id: int | None = None,
+    think_open_token_ids: list[int] | None = None,
+    think_close_token_ids: list[int] | None = None,
     window_k: int = 32,
 ) -> tuple[str, dict]:
     """
@@ -240,7 +239,7 @@ def generate_one(
     None when the capture never fired.
 
     Secondary <think> blocks (n_think_blocks > 1) are flagged but not re-captured.
-    If think_open_token_id is None, the fallback treats all generation as output phase.
+    If think_open_token_ids is None, the fallback treats all generation as output phase.
 
     KV cache note: at step 0 hidden_states shape is (1, prompt_len, d_model); at step
     >0 shape is (1, 1, d_model). Index [-1] always selects the last / only token.
@@ -275,7 +274,7 @@ def generate_one(
 
     # Phase: before_think | in_think | in_output
     # If think token detection is disabled, fall straight to in_output (whole gen = output)
-    phase = "before_think" if think_open_token_id is not None else "in_output"
+    phase = "before_think" if think_open_token_ids is not None else "in_output"
     capture_think_close_next = False
     n_think_blocks = 0
     secondary_think_positions: list[int] = []
@@ -319,7 +318,7 @@ def generate_one(
                 cur_input_tok = last_next_tok  # None at step 0
 
                 # --- Phase transitions on INPUT token ---
-                if think_open_token_id is not None and cur_input_tok == think_open_token_id:
+                if think_open_token_ids is not None and generated_ids[-len(think_open_token_ids):] == think_open_token_ids:
                     n_think_blocks += 1
                     if n_think_blocks == 1:
                         phase = "in_think"
@@ -358,8 +357,8 @@ def generate_one(
                 last_next_tok = next_tok
 
                 # --- Update flags on PREDICTED token ---
-                if (think_close_token_id is not None
-                        and next_tok == think_close_token_id
+                if (think_close_token_ids is not None
+                        and generated_ids[-len(think_close_token_ids):] == think_close_token_ids
                         and phase == "in_think"):
                     # Snapshot think_late now — includes hs for this step (last thinking state)
                     think_late_snapshot = pad_dq(think_late_dq)
@@ -428,13 +427,13 @@ def run_condition(
     print(f"{'='*64}")
 
     sv = steering_vector if strength != 0.0 else None
-    think_open_id = get_think_open_token_id(tokenizer)
-    think_close_id = get_think_close_token_id(tokenizer)
+    think_open_ids = get_think_open_token_ids(tokenizer)
+    think_close_ids = get_think_close_token_ids(tokenizer)
 
-    if think_open_id is not None:
-        print(f"Think-open token id : {think_open_id}")
-    if think_close_id is not None:
-        print(f"Think-close token id: {think_close_id}")
+    if think_open_ids is not None:
+        print(f"Think-open tokens : {think_open_ids}")
+    if think_close_ids is not None:
+        print(f"Think-close tokens: {think_close_ids}")
 
     all_caps: dict[str, list] = {k: [] for k in _CAPTURE_KEYS}
     all_n_think_blocks: list[int] = []
@@ -452,8 +451,8 @@ def run_condition(
             sv, strength, args.steering_layers,
             args.target_layers, args.max_new_tokens, device,
             temperature=args.temperature,
-            think_open_token_id=think_open_id,
-            think_close_token_id=think_close_id,
+            think_open_token_ids=think_open_ids,
+            think_close_token_ids=think_close_ids,
             window_k=args.window_k,
         )
 
