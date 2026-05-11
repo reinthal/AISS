@@ -291,13 +291,6 @@ def generate_one(
             if step_ref[0] == 0:
                 # Prefill: steer user tokens only.
                 return (output[0] + p * user_mask.to(output[0].dtype),) + output[1:]
-            if step_ref[0] == 1:
-                # First decode step: no steering.
-                # nnsight_steer.py passes the user_mask at j=0 but the layer output
-                # seq_len is 1 at decode time, so the mask truncates to position 0
-                # (always padding/BOS, never a user token) → effectively no steering.
-                # Replicating that here: skipping step 1 prevents immediate degeneration.
-                return output
             # Subsequent decode steps: full unconditional steering.
             return (output[0] + p,) + output[1:]
         return hook
