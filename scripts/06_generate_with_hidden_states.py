@@ -273,6 +273,15 @@ def generate_one(
         if _tid is not None and _tid != tokenizer.unk_token_id:
             stop_ids.add(_tid)
 
+    # The chat template appends <think> as part of the generation prompt, so the
+    # think-open token(s) are in the prompt rather than generated_ids. Pre-set the
+    # phase so we start capturing think states immediately at step 0.
+    if think_open_token_ids is not None:
+        prompt_ids_list = input_ids[0].tolist()
+        if prompt_ids_list[-len(think_open_token_ids):] == think_open_token_ids:
+            phase = "in_think"
+            n_think_blocks = 1
+
     step_ref = [0]
 
     def make_steering_hook(perturbation: torch.Tensor):
@@ -346,10 +355,14 @@ def generate_one(
 
                 cur_input_tok = last_next_tok  # None at step 0
 
-                # --- Phase transitions on INPUT token ---
-                if think_open_token_ids is not None and generated_ids[-len(think_open_token_ids):] == think_open_token_ids:
+                # --- Phase transitions on GENERATED token ---
+                # Detect <think> appearing in generated output (secondary blocks only —
+                # the first block is pre-detected from the prompt).
+                if think_open_token_ids is not None and len(generated_ids) >= len(think_open_token_ids) \
+                        and generated_ids[-len(think_open_token_ids):] == think_open_token_ids:
                     n_think_blocks += 1
                     if n_think_blocks == 1:
+                        # Shouldn't happen (pre-detected), but handle gracefully
                         phase = "in_think"
                     else:
                         secondary_think_positions.append(step)

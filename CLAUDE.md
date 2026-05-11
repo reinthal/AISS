@@ -411,8 +411,9 @@ Script 06 captures hidden states at five points during generation via a custom P
 K is set by `--window_k` (default 32). All captures padded to exactly K. Secondary `<think>` blocks are flagged (`n_think_blocks`, `secondary_think_positions`) but not re-captured.
 
 **Key Implementation Details:**
-- **BPE Token Sequences**: `<think>` and `</think>` are *not* single special tokens in Nemotron's vocabulary. They tokenize to sequences (e.g. `[14023, 771, 29]`). Script 06 dynamically tracks the end of `generated_ids` to detect phase transitions precisely.
+- **BPE Token Sequences**: `<think>` and `</think>` are *not* single special tokens in Nemotron's vocabulary. They tokenize to sequences (e.g. `[14023, 771, 29]`). The `<think>` open token is part of the prompt (appended by the chat template), so script 06 pre-detects it by checking whether the prompt ends with `think_open_token_ids` and starts immediately in `in_think` phase. `</think>` close is generated output and is detected from `generated_ids`.
 - **Prefill Steering Masking**: The steering vector is strictly masked to apply *only* to the user prompt tokens during the prefill step (step 0). Blindly applying the vector to system instructions or chat formatting tokens (`<|start_header_id|>`) destroys coherence and causes infinite garbage generation loops. During decode steps (step > 0), steering applies unconditionally.
+- **Sampling vs. Generation Collapse**: Steering vectors shift logits and can artificially elevate tokens like spaces or newlines. Under deterministic greedy decoding (argmax), the model can get stuck in infinite repetition loops. Script 06 implements `top_p=0.95` and `temperature=0.6` to break these deterministic loops via sampling noise, matching script 02.
 
 **Run order for Extension 2c (MVP)**:
 ```bash
