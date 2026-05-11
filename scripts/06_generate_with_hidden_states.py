@@ -276,11 +276,17 @@ def generate_one(
     # The chat template appends <think> as part of the generation prompt, so the
     # think-open token(s) are in the prompt rather than generated_ids. Pre-set the
     # phase so we start capturing think states immediately at step 0.
+    # Search within the last 8 tokens to tolerate trailing newline/whitespace tokens
+    # that some chat templates append after <think>.
     if think_open_token_ids is not None:
         prompt_ids_list = input_ids[0].tolist()
-        if prompt_ids_list[-len(think_open_token_ids):] == think_open_token_ids:
-            phase = "in_think"
-            n_think_blocks = 1
+        seq_len = len(think_open_token_ids)
+        search_start = max(0, len(prompt_ids_list) - seq_len - 8)
+        for _i in range(len(prompt_ids_list) - seq_len, search_start - 1, -1):
+            if prompt_ids_list[_i : _i + seq_len] == think_open_token_ids:
+                phase = "in_think"
+                n_think_blocks = 1
+                break
 
     step_ref = [0]
 
