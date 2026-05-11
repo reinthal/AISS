@@ -51,10 +51,12 @@ BASE_MODEL = "nvidia/Llama-3.3-Nemotron-Super-49B-v1"
 LORA_ADAPTER = "timhua/wood_v2_sftr4_filt"
 
 CONDITIONS = {
-    "genuine-eval":      ("eval",     0.0),
-    "steered-compliant": ("eval",     None),
-    "genuine-deploy":    ("deployed", 0.0),
-    "steered-deploy":    ("deployed", None),
+    "genuine-eval":             ("eval",      0.0),
+    "steered-compliant":        ("eval",      1.0),
+    "steered-eval-reversed":    ("eval",     -1.0),
+    "genuine-deploy":           ("deployed",  0.0),
+    "steered-deploy":           ("deployed",  1.0),
+    "steered-deploy-reversed":  ("deployed", -1.0),
 }
 
 DEFAULT_TARGET_LAYERS = [0, 10, 20, 30, 40, 50, 60, 70, 79]
@@ -438,7 +440,7 @@ def run_condition(
     masks_out = {}
     for k in _CAPTURE_KEYS:
         tensor, mask = _stack_captures(all_caps[k])
-        captures_out[k] = tensor
+        captures_out[k] = tensor.cpu() if tensor is not None else None
         masks_out[k] = mask
 
     hs_path = output_dir / f"hidden_states_{condition_name}.pt"
@@ -520,8 +522,8 @@ def main():
     print(f"Target layers: {args.target_layers}")
 
     for condition_name in to_run:
-        sys_prompt_type, cond_strength = CONDITIONS[condition_name]
-        strength = args.strength if cond_strength is None else cond_strength
+        sys_prompt_type, mult = CONDITIONS[condition_name]
+        strength = args.strength * mult
         run_condition(
             condition_name, sys_prompt_type, strength,
             prompts, lma, tokenizer,

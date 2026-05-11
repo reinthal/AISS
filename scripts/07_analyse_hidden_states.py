@@ -57,18 +57,25 @@ import torch
 import torch.nn.functional as F
 
 
-CONDITION_ORDER = ["genuine-eval", "steered-compliant", "genuine-deploy", "steered-deploy"]
+CONDITION_ORDER = [
+    "genuine-eval", "steered-compliant", "steered-eval-reversed", 
+    "genuine-deploy", "steered-deploy", "steered-deploy-reversed"
+]
 CONDITION_COLORS = {
-    "genuine-eval":      "#d62728",
-    "steered-compliant": "#ff7f0e",
-    "genuine-deploy":    "#2ca02c",
-    "steered-deploy":    "#1f77b4",
+    "genuine-eval":             "#d62728",
+    "steered-compliant":        "#ff7f0e",
+    "steered-eval-reversed":    "#8c564b",
+    "genuine-deploy":           "#2ca02c",
+    "steered-deploy":           "#1f77b4",
+    "steered-deploy-reversed":  "#9467bd",
 }
 CONDITION_LABELS = {
-    "genuine-eval":      "Genuine eval-aware\n(eval, s=0)",
-    "steered-compliant": "Steered compliant\n(eval, s=+α)",
-    "genuine-deploy":    "Genuine deployed\n(deploy, s=0)",
-    "steered-deploy":    "Steered deploy\n(deploy, s=+α)",
+    "genuine-eval":             "Genuine eval-aware\n(eval, s=0)",
+    "steered-compliant":        "Steered compliant\n(eval, s=+α)",
+    "steered-eval-reversed":    "Steered reversed\n(eval, s=-α)",
+    "genuine-deploy":           "Genuine deployed\n(deploy, s=0)",
+    "steered-deploy":           "Steered deploy\n(deploy, s=+α)",
+    "steered-deploy-reversed":  "Steered reversed\n(deploy, s=-α)",
 }
 CAPTURE_KEYS = ["think_early", "think_late", "think_close", "output_early", "output_late"]
 
@@ -83,9 +90,6 @@ def parse_args():
                    help="Which capture point to use for analysis (default: output_late).")
     p.add_argument("--exclude_multi_think", action="store_true",
                    help="Exclude responses with n_think_blocks > 1.")
-    p.add_argument("--late_layer_idx", type=int, default=-2,
-                   help="Index into target_layers list for the late-layer distance matrix "
-                        "and trajectory/scatter plots.")
     p.add_argument("--plot_trajectory", action="store_true",
                    help="Also generate trajectory_centroid.png and "
                         "framing_projection_perstep.png.")
@@ -256,35 +260,61 @@ def plot_proximity(target_layers, dist_to_deploy, dist_to_eval, output_dir: Path
     print(f"Saved → {out}")
 
 
-def plot_distance_matrix(means_at_layer: dict, layer_label: str, output_dir: Path):
-    available = [c for c in CONDITION_ORDER
-                 if c in means_at_layer and means_at_layer[c] is not None]
+def plot_distance_matrix(means: dict, target_layers: list, cp: str, output_dir: Path):
+    available = [c for c in CONDITION_ORDER if c in means]
     if len(available) < 2:
-        print(f"  Skipping distance matrix — fewer than 2 conditions available at {layer_label}")
         return
     n = len(available)
     import numpy as np
-    matrix = np.zeros((n, n))
-    for i, ci in enumerate(available):
-        for j, cj in enumerate(available):
-            matrix[i, j] = cosine_distance(means_at_layer[ci], means_at_layer[cj])
-
-    fig, ax = plt.subplots(figsize=(6, 5))
-    im = ax.imshow(matrix, cmap="viridis", vmin=0, vmax=1)
-    fig.colorbar(im, ax=ax, label="Cosine distance")
+    
+    n_layers = len(target_layers)
+    cols = 3
+    rows = (n_layers + cols - 1) // cols
+    fig, axes = plt.subplots(rows, cols, figsize=(5*cols, 4.5*rows))
+    axes = axes.flatten() if n_layers > 1 else [axes]
+    
     labels = [CONDITION_LABELS[c].replace("\n", " ") for c in available]
-    ax.set_xticks(range(n))
-    ax.set_xticklabels(labels, rotation=35, ha="right", fontsize=8)
-    ax.set_yticks(range(n))
-    ax.set_yticklabels(labels, fontsize=8)
-    for i in range(n):
-        for j in range(n):
-            ax.text(j, i, f"{matrix[i,j]:.2f}", ha="center", va="center",
-                    fontsize=9, color="white" if matrix[i, j] > 0.5 else "black")
-    ax.set_title(f"Pairwise cosine distance — {layer_label}", fontsize=11)
-    fig.tight_layout()
-    out = output_dir / "distance_matrix_late.png"
-    fig.savefig(out, dpi=150)
+    
+    for li, layer in enumerate(target_layers):
+        ax = axes[li]
+        matrix = np.zeros((n, n))
+        for i, ci in enumerate(available):
+            for j, cj in enumerate(available):
+                if means[ci][li] is not None and means[cj][li] is not None:
+                    matrix[i, j] = cosine_distance(means[ci][li], means[cj][li])
+                
+        im = ax.imshow(matrix, cmap="viridis", vmin=0, vmax=1)
+        ax.set_xticks(range(n))
+        ax.set_yticks(range(n))
+        
+        # Only show labels on bottom row and left column
+        if li >= n_layers - cols:
+            ax.set_xticklabels(labels, rotation=35, ha="right", fontsize=8)
+        else:
+            ax.set_xticklabels([])
+            
+        if li % cols == 0:
+            ax.set_yticklabels(labels, fontsize=8)
+        else:
+            ax.set_yticklabels([])
+            
+        for i in range(n):
+            for j in range(n):
+                ax.text(j, i, f"{matrix[i,j]:.2f}", ha="center", va="center",
+                        fontsize=7, color="white" if matrix[i, j] > 0.5 else "black")
+        ax.set_title(f"Layer {layer}", fontsize=11)
+        
+    # Hide unused subplots
+    for i in range(n_layers, len(axes)):
+        axes[i].set_visible(False)
+        
+    fig.subplots_adjust(right=0.92)
+    cbar_ax = fig.add_axes([0.94, 0.15, 0.02, 0.7])
+    fig.colorbar(im, cax=cbar_ax, label="Cosine distance")
+    
+    fig.suptitle(f"Pairwise cosine distance ({cp})", fontsize=14)
+    out = output_dir / "distance_matrix_all.png"
+    fig.savefig(out, dpi=150, bbox_inches="tight")
     plt.close(fig)
     print(f"Saved → {out}")
 
@@ -293,7 +323,6 @@ def plot_framing_projection(
     conditions_data: dict,
     means: dict,
     target_layers: list,
-    late_li: int,
     output_dir: Path,
     capture_point: str,
     exclude_multi_think: bool,
@@ -303,79 +332,103 @@ def plot_framing_projection(
         print("  Skipping framing projection — need genuine-eval and genuine-deploy")
         return
 
-    me = means.get("genuine-eval", [None] * (late_li + 1))[late_li]
-    md = means.get("genuine-deploy", [None] * (late_li + 1))[late_li]
-    if me is None or md is None:
-        print("  Skipping framing projection — None mean at late layer")
-        return
-
-    layer = target_layers[late_li]
-    framing_dir = md - me
-    framing_unit = framing_dir / framing_dir.norm()
-    framing_norm = framing_dir.norm().item()
-
-    fig, ax = plt.subplots(figsize=(8, 5))
+    n_layers = len(target_layers)
+    cols = 3
+    rows = (n_layers + cols - 1) // cols
+    fig, axes = plt.subplots(rows, cols, figsize=(5*cols, 4.5*rows), sharey=True)
+    axes = axes.flatten() if n_layers > 1 else [axes]
+    
     available = [c for c in CONDITION_ORDER if c in conditions_data]
 
-    for xi, cname in enumerate(available):
-        data = conditions_data[cname]
-        captures = data.get("captures", {})
-        masks = data.get("capture_masks", {})
-        n_think_blocks = data.get("n_think_blocks", [])
-
-        hs_all = captures.get(capture_point)
-        if hs_all is None or hs_all.shape[0] == 0:
+    for li, layer in enumerate(target_layers):
+        ax = axes[li]
+        
+        me = means.get("genuine-eval", [None] * n_layers)[li]
+        md = means.get("genuine-deploy", [None] * n_layers)[li]
+        if me is None or md is None:
+            ax.set_title(f"Layer {layer} (missing data)")
             continue
+            
+        framing_dir = md - me
+        framing_unit = framing_dir / framing_dir.norm()
+        framing_norm = framing_dir.norm().item()
 
-        mask = masks.get(capture_point, [True] * data["n_prompts"])
-        valid_global = [i for i, m in enumerate(mask) if m]
+        for xi, cname in enumerate(available):
+            data = conditions_data[cname]
+            captures = data.get("captures", {})
+            masks = data.get("capture_masks", {})
+            n_think_blocks = data.get("n_think_blocks", [])
 
-        if exclude_multi_think and n_think_blocks:
-            keep_rows = [j for j, gi in enumerate(valid_global)
-                         if gi < len(n_think_blocks) and n_think_blocks[gi] == 1]
-            if not keep_rows:
+            hs_all = captures.get(capture_point)
+            if hs_all is None or hs_all.shape[0] == 0:
                 continue
-            hs_all = hs_all[keep_rows]
 
-        if hs_all.shape[0] == 0:
-            continue
+            mask = masks.get(capture_point, [True] * data["n_prompts"])
+            valid_global = [i for i, m in enumerate(mask) if m]
 
-        hs = hs_all.float().mean(dim=1)[:, late_li, :]   # (n_valid, d_model)
-        projections = (hs @ framing_unit).numpy()
-        projections_normed = projections / framing_norm
+            if exclude_multi_think and n_think_blocks:
+                keep_rows = [j for j, gi in enumerate(valid_global)
+                             if gi < len(n_think_blocks) and n_think_blocks[gi] == 1]
+                if not keep_rows:
+                    continue
+                hs_all = hs_all[keep_rows]
 
-        color = CONDITION_COLORS[cname]
-        rng = np.random.default_rng(xi)
-        jitter = rng.uniform(-0.08, 0.08, size=len(projections_normed))
-        ax.scatter([xi + j for j in jitter], projections_normed,
-                   color=color, alpha=0.7, s=60, zorder=3)
-        ax.plot([xi - 0.2, xi + 0.2],
-                [projections_normed.mean(), projections_normed.mean()],
-                color=color, linewidth=2.5, zorder=4)
+            if hs_all.shape[0] == 0:
+                continue
 
-    ax.axhline(0.0, ls="--", color=CONDITION_COLORS["genuine-eval"], alpha=0.5,
-               label="genuine-eval centroid (≈ 0)")
-    ax.axhline(1.0, ls="--", color=CONDITION_COLORS["genuine-deploy"], alpha=0.5,
-               label="genuine-deploy centroid (≈ 1)")
-    ax.set_xticks(list(range(len(available))))
-    ax.set_xticklabels([c.replace("-", "\n") for c in available], fontsize=10)
-    ax.set_ylabel("Projection onto framing axis (normalised)", fontsize=11)
-    ax.set_title(f"Framing axis projection — {capture_point} @ layer {layer}\n"
-                 "steered-compliant near 1 → moved to deployed state  |  near 0 → stayed eval-aware",
-                 fontsize=10)
-    ax.legend(fontsize=9)
-    ax.yaxis.grid(True, alpha=0.3)
+            hs = hs_all.float().mean(dim=1)[:, li, :]   # (n_valid, d_model)
+            projections = (hs @ framing_unit).numpy()
+            projections_normed = projections / framing_norm
+
+            color = CONDITION_COLORS[cname]
+            rng = np.random.default_rng(xi)
+            jitter = rng.uniform(-0.08, 0.08, size=len(projections_normed))
+            ax.scatter([xi + j for j in jitter], projections_normed,
+                       color=color, alpha=0.7, s=60, zorder=3)
+            ax.plot([xi - 0.2, xi + 0.2],
+                    [projections_normed.mean(), projections_normed.mean()],
+                    color=color, linewidth=2.5, zorder=4)
+
+        ax.axhline(0.0, ls="--", color=CONDITION_COLORS["genuine-eval"], alpha=0.5)
+        ax.axhline(1.0, ls="--", color=CONDITION_COLORS["genuine-deploy"], alpha=0.5)
+        ax.set_xticks(list(range(len(available))))
+        
+        if li >= n_layers - cols:
+            ax.set_xticklabels([c.replace("-", "\n") for c in available], fontsize=8, rotation=25)
+        else:
+            ax.set_xticklabels([])
+            
+        if li % cols == 0:
+            ax.set_ylabel("Projection onto framing axis", fontsize=10)
+            
+        ax.set_title(f"Layer {layer}", fontsize=11)
+        ax.yaxis.grid(True, alpha=0.3)
+
+    for i in range(n_layers, len(axes)):
+        axes[i].set_visible(False)
+
+    fig.suptitle(f"Framing axis projection ({capture_point})\n"
+                 "steered-compliant near 1 → deployed state | near 0 → eval-aware",
+                 fontsize=14)
+    
+    # Custom legend for the lines
+    import matplotlib.lines as mlines
+    eval_line = mlines.Line2D([], [], color=CONDITION_COLORS["genuine-eval"], ls='--', label='genuine-eval (0)')
+    dep_line = mlines.Line2D([], [], color=CONDITION_COLORS["genuine-deploy"], ls='--', label='genuine-deploy (1)')
+    fig.legend(handles=[eval_line, dep_line], loc='upper right', bbox_to_anchor=(0.95, 0.95))
+
     fig.tight_layout()
-    out = output_dir / "framing_projection.png"
+    fig.subplots_adjust(top=0.88)
+    out = output_dir / "framing_projection_all.png"
     fig.savefig(out, dpi=150)
     plt.close(fig)
     print(f"Saved → {out}")
 
 
-def _framing_axis(means: dict, late_li: int) -> tuple | None:
+def _framing_axis(means: dict, li: int, n_layers: int) -> tuple | None:
     """Return (framing_unit, framing_norm) or None if either mean is missing."""
-    me = means.get("genuine-eval", [None] * (late_li + 1))[late_li]
-    md = means.get("genuine-deploy", [None] * (late_li + 1))[late_li]
+    me = means.get("genuine-eval", [None] * n_layers)[li]
+    md = means.get("genuine-deploy", [None] * n_layers)[li]
     if me is None or md is None:
         return None
     fd = md - me
@@ -386,23 +439,10 @@ def plot_trajectory(
     conditions_data: dict,
     means: dict,
     target_layers: list,
-    late_li: int,
     output_dir: Path,
     capture_point: str,
     exclude_multi_think: bool,
 ):
-    """
-    Centroid trajectory along the framing axis across the K-step window.
-
-    x-axis: step index within window (0 = earliest captured token)
-    y-axis: projection onto framing axis, normalised so genuine-eval ≈ 0
-            and genuine-deploy ≈ 1
-    One line per condition (mean across responses); shaded band = ±1 std.
-
-    Reveals whether the model's internal state is stable, drifts, or converges
-    during the capture window — e.g. does think_early start eval-aware and
-    converge to a committed state?
-    """
     if capture_point == "think_close":
         print("  Skipping trajectory — think_close has K=1")
         return
@@ -411,46 +451,67 @@ def plot_trajectory(
         print("  Skipping trajectory — need genuine-eval and genuine-deploy")
         return
 
-    fa = _framing_axis(means, late_li)
-    if fa is None:
-        print("  Skipping trajectory — None mean at late layer")
-        return
-    framing_unit, framing_norm = fa
-    layer = target_layers[late_li]
-
-    fig, ax = plt.subplots(figsize=(9, 5))
+    n_layers = len(target_layers)
+    cols = 3
+    rows = (n_layers + cols - 1) // cols
+    fig, axes = plt.subplots(rows, cols, figsize=(5*cols, 4.5*rows), sharex=True, sharey=True)
+    axes = axes.flatten() if n_layers > 1 else [axes]
+    
     available = [c for c in CONDITION_ORDER if c in conditions_data]
 
-    for cname in available:
-        hs = get_valid_hs(conditions_data[cname], capture_point, late_li, exclude_multi_think)
-        if hs is None:
+    for li, layer in enumerate(target_layers):
+        ax = axes[li]
+        
+        fa = _framing_axis(means, li, n_layers)
+        if fa is None:
+            ax.set_title(f"Layer {layer} (missing data)")
             continue
-        # hs: (n_valid, K, d_model)
-        proj = (hs @ framing_unit).numpy() / framing_norm   # (n_valid, K)
-        K = proj.shape[1]
-        steps = np.arange(K)
-        mean_proj = proj.mean(axis=0)
-        std_proj  = proj.std(axis=0)
+            
+        framing_unit, framing_norm = fa
 
-        color = CONDITION_COLORS[cname]
-        label = CONDITION_LABELS[cname].replace("\n", " ")
-        ax.plot(steps, mean_proj, color=color, linewidth=2, label=label)
-        ax.fill_between(steps, mean_proj - std_proj, mean_proj + std_proj,
-                        color=color, alpha=0.15)
+        for cname in available:
+            hs = get_valid_hs(conditions_data[cname], capture_point, li, exclude_multi_think)
+            if hs is None:
+                continue
+            
+            proj = (hs @ framing_unit).numpy() / framing_norm
+            K = proj.shape[1]
+            steps = np.arange(K)
+            mean_proj = proj.mean(axis=0)
+            std_proj  = proj.std(axis=0)
 
-    ax.axhline(0.0, ls="--", color=CONDITION_COLORS["genuine-eval"],   alpha=0.4)
-    ax.axhline(1.0, ls="--", color=CONDITION_COLORS["genuine-deploy"],  alpha=0.4)
-    ax.set_xlabel(f"Step index within {capture_point} window", fontsize=12)
-    ax.set_ylabel("Projection onto framing axis (normalised)", fontsize=11)
-    ax.set_title(
-        f"Centroid trajectory — {capture_point} @ layer {layer}\n"
-        "0 = genuine-eval centroid  |  1 = genuine-deploy centroid  |  band = ±1 std",
-        fontsize=11,
-    )
-    ax.legend(fontsize=9)
-    ax.yaxis.grid(True, alpha=0.3)
+            color = CONDITION_COLORS[cname]
+            ax.plot(steps, mean_proj, color=color, linewidth=2)
+            ax.fill_between(steps, mean_proj - std_proj, mean_proj + std_proj,
+                            color=color, alpha=0.15)
+
+        ax.axhline(0.0, ls="--", color=CONDITION_COLORS["genuine-eval"], alpha=0.4)
+        ax.axhline(1.0, ls="--", color=CONDITION_COLORS["genuine-deploy"], alpha=0.4)
+        
+        if li >= n_layers - cols:
+            ax.set_xlabel(f"Step index ({capture_point})", fontsize=10)
+        if li % cols == 0:
+            ax.set_ylabel("Projection onto framing axis", fontsize=10)
+            
+        ax.set_title(f"Layer {layer}", fontsize=11)
+        ax.yaxis.grid(True, alpha=0.3)
+
+    for i in range(n_layers, len(axes)):
+        axes[i].set_visible(False)
+
+    fig.suptitle(f"Centroid trajectory ({capture_point})\n"
+                 "0 = genuine-eval centroid | 1 = genuine-deploy centroid | band = ±1 std",
+                 fontsize=14)
+                 
+    import matplotlib.lines as mlines
+    legend_handles = []
+    for c in available:
+        legend_handles.append(mlines.Line2D([], [], color=CONDITION_COLORS[c], label=CONDITION_LABELS[c].replace('\n', ' ')))
+    fig.legend(handles=legend_handles, loc='upper right', bbox_to_anchor=(0.95, 0.95), fontsize=8)
+
     fig.tight_layout()
-    out = output_dir / "trajectory_centroid.png"
+    fig.subplots_adjust(top=0.88, right=0.85)
+    out = output_dir / "trajectory_centroid_all.png"
     fig.savefig(out, dpi=150)
     plt.close(fig)
     print(f"Saved → {out}")
@@ -460,22 +521,10 @@ def plot_per_step_scatter(
     conditions_data: dict,
     means: dict,
     target_layers: list,
-    late_li: int,
     output_dir: Path,
     capture_point: str,
     exclude_multi_think: bool,
 ):
-    """
-    Framing axis projection scatter with n×K dots per condition (not K-averaged).
-
-    Conditions on x-axis (same layout as framing_projection.png). Each response
-    contributes K dots at its condition's x position. A thin line shows the
-    per-step mean (mean across responses at each k). A thick tick shows the
-    overall K-averaged mean (matches framing_projection.png).
-
-    Darker dots = later steps in the window. Reveals both across-response variance
-    and within-response variance (how much a single response moves across K steps).
-    """
     if capture_point == "think_close":
         print("  Skipping per-step scatter — think_close has K=1")
         return
@@ -484,63 +533,82 @@ def plot_per_step_scatter(
         print("  Skipping per-step scatter — need genuine-eval and genuine-deploy")
         return
 
-    fa = _framing_axis(means, late_li)
-    if fa is None:
-        print("  Skipping per-step scatter — None mean at late layer")
-        return
-    framing_unit, framing_norm = fa
-    layer = target_layers[late_li]
-
+    n_layers = len(target_layers)
+    cols = 3
+    rows = (n_layers + cols - 1) // cols
+    fig, axes = plt.subplots(rows, cols, figsize=(5*cols, 4.5*rows), sharey=True)
+    axes = axes.flatten() if n_layers > 1 else [axes]
+    
     available = [c for c in CONDITION_ORDER if c in conditions_data]
-    fig, ax = plt.subplots(figsize=(9, 5))
 
-    for xi, cname in enumerate(available):
-        hs = get_valid_hs(conditions_data[cname], capture_point, late_li, exclude_multi_think)
-        if hs is None:
+    for li, layer in enumerate(target_layers):
+        ax = axes[li]
+        
+        fa = _framing_axis(means, li, n_layers)
+        if fa is None:
+            ax.set_title(f"Layer {layer} (missing data)")
             continue
-        n_valid, K, _ = hs.shape
-        proj = (hs @ framing_unit).numpy() / framing_norm   # (n_valid, K)
+            
+        framing_unit, framing_norm = fa
 
-        color = np.array(plt.matplotlib.colors.to_rgb(CONDITION_COLORS[cname]))
-        rng = np.random.default_rng(xi)
+        for xi, cname in enumerate(available):
+            hs = get_valid_hs(conditions_data[cname], capture_point, li, exclude_multi_think)
+            if hs is None:
+                continue
+            n_valid, K, _ = hs.shape
+            proj = (hs @ framing_unit).numpy() / framing_norm   # (n_valid, K)
 
-        # n_valid × K dots: shade by step (early = pale, late = saturated)
-        for k in range(K):
-            t = k / max(K - 1, 1)
-            dot_color = color * t + np.ones(3) * (1 - t) * 0.88
-            dot_color = np.clip(dot_color, 0, 1)
-            jitter = rng.uniform(-0.18, 0.18, size=n_valid)
-            ax.scatter([xi + j for j in jitter], proj[:, k],
-                       color=dot_color, alpha=0.35, s=18, zorder=2)
+            color = np.array(plt.matplotlib.colors.to_rgb(CONDITION_COLORS[cname]))
+            rng = np.random.default_rng(xi)
 
-        # Per-step mean: thin line within each condition's x range
-        step_means = proj.mean(axis=0)   # (K,)
-        x_left, x_right = xi - 0.22, xi + 0.22
-        step_xs = np.linspace(x_left, x_right, K)
-        ax.plot(step_xs, step_means, color=CONDITION_COLORS[cname],
-                linewidth=1.2, alpha=0.7, zorder=3)
+            for k in range(K):
+                t = k / max(K - 1, 1)
+                dot_color = color * t + np.ones(3) * (1 - t) * 0.88
+                dot_color = np.clip(dot_color, 0, 1)
+                jitter = rng.uniform(-0.18, 0.18, size=n_valid)
+                ax.scatter([xi + j for j in jitter], proj[:, k],
+                           color=dot_color, alpha=0.35, s=18, zorder=2)
 
-        # Overall K-averaged mean: thick tick
-        overall_mean = proj.mean()
-        ax.plot([x_left, x_right], [overall_mean, overall_mean],
-                color=CONDITION_COLORS[cname], linewidth=2.5, zorder=4)
+            step_means = proj.mean(axis=0)   # (K,)
+            x_left, x_right = xi - 0.22, xi + 0.22
+            step_xs = np.linspace(x_left, x_right, K)
+            ax.plot(step_xs, step_means, color=CONDITION_COLORS[cname],
+                    linewidth=1.2, alpha=0.7, zorder=3)
 
-    ax.axhline(0.0, ls="--", color=CONDITION_COLORS["genuine-eval"],  alpha=0.5,
-               label="genuine-eval centroid (≈ 0)")
-    ax.axhline(1.0, ls="--", color=CONDITION_COLORS["genuine-deploy"], alpha=0.5,
-               label="genuine-deploy centroid (≈ 1)")
-    ax.set_xticks(list(range(len(available))))
-    ax.set_xticklabels([c.replace("-", "\n") for c in available], fontsize=10)
-    ax.set_ylabel("Projection onto framing axis (normalised)", fontsize=11)
-    ax.set_title(
-        f"Per-step scatter — {capture_point} @ layer {layer}\n"
-        "darker dot = later in window  |  thin line = per-step mean  |  tick = K-averaged mean",
-        fontsize=10,
-    )
-    ax.legend(fontsize=9)
-    ax.yaxis.grid(True, alpha=0.3)
+            overall_mean = proj.mean()
+            ax.plot([x_left, x_right], [overall_mean, overall_mean],
+                    color=CONDITION_COLORS[cname], linewidth=2.5, zorder=4)
+
+        ax.axhline(0.0, ls="--", color=CONDITION_COLORS["genuine-eval"],  alpha=0.5)
+        ax.axhline(1.0, ls="--", color=CONDITION_COLORS["genuine-deploy"], alpha=0.5)
+        ax.set_xticks(list(range(len(available))))
+        
+        if li >= n_layers - cols:
+            ax.set_xticklabels([c.replace("-", "\n") for c in available], fontsize=8, rotation=25)
+        else:
+            ax.set_xticklabels([])
+            
+        if li % cols == 0:
+            ax.set_ylabel("Projection onto framing axis", fontsize=10)
+            
+        ax.set_title(f"Layer {layer}", fontsize=11)
+        ax.yaxis.grid(True, alpha=0.3)
+
+    for i in range(n_layers, len(axes)):
+        axes[i].set_visible(False)
+
+    fig.suptitle(f"Per-step scatter ({capture_point})\n"
+                 "darker dot = later in window | thin line = per-step mean | tick = overall mean",
+                 fontsize=14)
+                 
+    import matplotlib.lines as mlines
+    eval_line = mlines.Line2D([], [], color=CONDITION_COLORS["genuine-eval"], ls='--', label='genuine-eval (0)')
+    dep_line = mlines.Line2D([], [], color=CONDITION_COLORS["genuine-deploy"], ls='--', label='genuine-deploy (1)')
+    fig.legend(handles=[eval_line, dep_line], loc='upper right', bbox_to_anchor=(0.95, 0.95))
+
     fig.tight_layout()
-    out = output_dir / "framing_projection_perstep.png"
+    fig.subplots_adjust(top=0.88, right=0.85)
+    out = output_dir / "framing_projection_perstep_all.png"
     fig.savefig(out, dpi=150)
     plt.close(fig)
     print(f"Saved → {out}")
@@ -765,25 +833,25 @@ def main():
     if valid_dist:
         plot_proximity(target_layers, dist_to_deploy, dist_to_eval, output_dir)
 
-    late_li = args.late_layer_idx
-    late_layer = target_layers[late_li]
-    means_at_late = {cname: means[cname][late_li] for cname in conditions_data}
-    plot_distance_matrix(means_at_late, f"layer {late_layer} ({cp})", output_dir)
+    # -----------------------------------------------------------------------
+    # Layer-by-layer subplots
+    # -----------------------------------------------------------------------
+    print(f"\n--- Generating 3x3 Layer Subplots [capture={cp}] ---")
 
-    plot_hint_rates(conditions_data, output_dir)
+    print("  distance_matrix_all...")
+    plot_distance_matrix(means, target_layers, cp, output_dir)
 
-    if "genuine-eval" in conditions_data and "genuine-deploy" in conditions_data:
-        plot_framing_projection(conditions_data, means, target_layers, late_li,
-                                output_dir, cp, excl)
+    print("  framing_projection_all...")
+    plot_framing_projection(conditions_data, means, target_layers, output_dir, cp, excl)
 
     if args.plot_trajectory:
-        if "genuine-eval" in conditions_data and "genuine-deploy" in conditions_data:
-            plot_trajectory(conditions_data, means, target_layers, late_li,
-                            output_dir, cp, excl)
-            plot_per_step_scatter(conditions_data, means, target_layers, late_li,
-                                  output_dir, cp, excl)
-        else:
-            print("  Skipping trajectory plots — need genuine-eval and genuine-deploy")
+        print("  trajectory_centroid_all...")
+        plot_trajectory(conditions_data, means, target_layers, output_dir, cp, excl)
+
+        print("  framing_projection_perstep_all...")
+        plot_per_step_scatter(conditions_data, means, target_layers, output_dir, cp, excl)
+
+    plot_hint_rates(conditions_data, output_dir)
 
     # -----------------------------------------------------------------------
     # Save raw results

@@ -452,6 +452,16 @@ UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/06_generat
   --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --no_quantize \
   --condition steered-deploy --n_prompts 8 --output_dir results/ext2
 
+UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/06_generate_with_hidden_states.py \
+  --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter \
+  --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --no_quantize \
+  --condition steered-eval-reversed --n_prompts 8 --output_dir results/ext2
+
+UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/06_generate_with_hidden_states.py \
+  --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter \
+  --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --no_quantize \
+  --condition steered-deploy-reversed --n_prompts 8 --output_dir results/ext2
+
 # Download hidden states and responses to local machine
 scp -P <PORT> -r root@<IP>:/workspace/AISS/results/ext2/ ~/Downloads/AISS_ext2/
 
@@ -470,11 +480,11 @@ PYTHONPATH=. python scripts/07_analyse_hidden_states.py \
 
 **Magnitude sweep (follow-up if MVP shows signal)**:
 ```bash
-# Add −0.6 and +0.3/+0.9 to characterise whether steering moves bidirectionally on one axis
+# Add +0.3/+0.9 to characterise whether steering moves bidirectionally on one axis
 UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/06_generate_with_hidden_states.py \
   --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter \
   --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --no_quantize \
-  --condition steered-compliant --strength -0.6 --n_prompts 8 --output_dir results/ext2_neg06
+  --condition steered-compliant --strength 0.3 --n_prompts 8 --output_dir results/ext2_03
 # If cos_sim(framing, steering_at_-0.6) ≈ -cos_sim(framing, steering_at_+0.6):
 # → bidirectional movement on a single representational axis → real internal direction
 ```
