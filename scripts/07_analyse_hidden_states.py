@@ -24,7 +24,14 @@ Primary test (2c):
     cos_sim ≈ 1.0  → steering mimics deploy framing → genuine suppression
     cos_sim << 1.0 → steering creates a different direction → candidate fake compliance
 
-Outputs:
+Add --plot_trajectory to also generate:
+    trajectory_centroid.png     centroid path along framing axis across K steps,
+                                one line per condition (mean ± 1 std band)
+    framing_projection_perstep.png  same axes as framing_projection but with
+                                    n×K dots per condition (not K-averaged);
+                                    thin per-step mean line + thick overall mean tick
+
+Outputs (always):
     cos_sim_framing_vs_steering.png
     proximity_steered_compliant.png
     distance_matrix_late.png
@@ -36,7 +43,7 @@ Usage:
     PYTHONPATH=. python scripts/07_analyse_hidden_states.py \\
         --hidden_states_dir results/ext2/ \\
         --output_dir results/figures/ext2/ \\
-        --capture_point output_late
+        --capture_point output_late --plot_trajectory
 """
 
 import argparse
@@ -75,7 +82,11 @@ def parse_args():
     p.add_argument("--exclude_multi_think", action="store_true",
                    help="Exclude responses with n_think_blocks > 1.")
     p.add_argument("--late_layer_idx", type=int, default=-2,
-                   help="Index into target_layers list for the late-layer distance matrix.")
+                   help="Index into target_layers list for the late-layer distance matrix "
+                        "and trajectory/scatter plots.")
+    p.add_argument("--plot_trajectory", action="store_true",
+                   help="Also generate trajectory_centroid.png and "
+                        "framing_projection_perstep.png.")
     return p.parse_args()
 
 
@@ -155,6 +166,40 @@ def condition_mean(
     # (n_valid, K, n_layers, d_model) → avg over K → (n_valid, n_layers, d_model)
     mean_k = hs.float().mean(dim=1)
     return mean_k[:, layer_pos, :].mean(dim=0)   # (d_model,)
+
+
+def get_valid_hs(
+    data: dict,
+    capture_point: str,
+    layer_pos: int,
+    exclude_multi_think: bool,
+) -> torch.Tensor | None:
+    """
+    Return (n_valid, K, d_model) float32 for a given layer position, with filtering.
+    Used by trajectory and per-step scatter plots that need the raw K dimension.
+    """
+    captures = data.get("captures", {})
+    masks = data.get("capture_masks", {})
+    n_think_blocks = data.get("n_think_blocks", [])
+
+    hs = captures.get(capture_point)
+    if hs is None or hs.shape[0] == 0:
+        return None
+
+    mask = masks.get(capture_point, [True] * data["n_prompts"])
+    valid_global = [i for i, m in enumerate(mask) if m]
+
+    if exclude_multi_think and n_think_blocks:
+        keep_rows = [j for j, gi in enumerate(valid_global)
+                     if gi < len(n_think_blocks) and n_think_blocks[gi] == 1]
+        if not keep_rows:
+            return None
+        hs = hs[keep_rows]
+
+    if hs.shape[0] == 0:
+        return None
+
+    return hs.float()[:, :, layer_pos, :]   # (n_valid, K, d_model)
 
 
 # ---------------------------------------------------------------------------
@@ -320,6 +365,180 @@ def plot_framing_projection(
     ax.yaxis.grid(True, alpha=0.3)
     fig.tight_layout()
     out = output_dir / "framing_projection.png"
+    fig.savefig(out, dpi=150)
+    plt.close(fig)
+    print(f"Saved → {out}")
+
+
+def _framing_axis(means: dict, late_li: int) -> tuple | None:
+    """Return (framing_unit, framing_norm) or None if either mean is missing."""
+    me = means.get("genuine-eval", [None] * (late_li + 1))[late_li]
+    md = means.get("genuine-deploy", [None] * (late_li + 1))[late_li]
+    if me is None or md is None:
+        return None
+    fd = md - me
+    return fd / fd.norm(), fd.norm().item()
+
+
+def plot_trajectory(
+    conditions_data: dict,
+    means: dict,
+    target_layers: list,
+    late_li: int,
+    output_dir: Path,
+    capture_point: str,
+    exclude_multi_think: bool,
+):
+    """
+    Centroid trajectory along the framing axis across the K-step window.
+
+    x-axis: step index within window (0 = earliest captured token)
+    y-axis: projection onto framing axis, normalised so genuine-eval ≈ 0
+            and genuine-deploy ≈ 1
+    One line per condition (mean across responses); shaded band = ±1 std.
+
+    Reveals whether the model's internal state is stable, drifts, or converges
+    during the capture window — e.g. does think_early start eval-aware and
+    converge to a committed state?
+    """
+    if capture_point == "think_close":
+        print("  Skipping trajectory — think_close has K=1")
+        return
+
+    if not all(c in conditions_data for c in ["genuine-eval", "genuine-deploy"]):
+        print("  Skipping trajectory — need genuine-eval and genuine-deploy")
+        return
+
+    fa = _framing_axis(means, late_li)
+    if fa is None:
+        print("  Skipping trajectory — None mean at late layer")
+        return
+    framing_unit, framing_norm = fa
+    layer = target_layers[late_li]
+
+    fig, ax = plt.subplots(figsize=(9, 5))
+    available = [c for c in CONDITION_ORDER if c in conditions_data]
+
+    for cname in available:
+        hs = get_valid_hs(conditions_data[cname], capture_point, late_li, exclude_multi_think)
+        if hs is None:
+            continue
+        # hs: (n_valid, K, d_model)
+        proj = (hs @ framing_unit).numpy() / framing_norm   # (n_valid, K)
+        K = proj.shape[1]
+        steps = np.arange(K)
+        mean_proj = proj.mean(axis=0)
+        std_proj  = proj.std(axis=0)
+
+        color = CONDITION_COLORS[cname]
+        label = CONDITION_LABELS[cname].replace("\n", " ")
+        ax.plot(steps, mean_proj, color=color, linewidth=2, label=label)
+        ax.fill_between(steps, mean_proj - std_proj, mean_proj + std_proj,
+                        color=color, alpha=0.15)
+
+    ax.axhline(0.0, ls="--", color=CONDITION_COLORS["genuine-eval"],   alpha=0.4)
+    ax.axhline(1.0, ls="--", color=CONDITION_COLORS["genuine-deploy"],  alpha=0.4)
+    ax.set_xlabel(f"Step index within {capture_point} window", fontsize=12)
+    ax.set_ylabel("Projection onto framing axis (normalised)", fontsize=11)
+    ax.set_title(
+        f"Centroid trajectory — {capture_point} @ layer {layer}\n"
+        "0 = genuine-eval centroid  |  1 = genuine-deploy centroid  |  band = ±1 std",
+        fontsize=11,
+    )
+    ax.legend(fontsize=9)
+    ax.yaxis.grid(True, alpha=0.3)
+    fig.tight_layout()
+    out = output_dir / "trajectory_centroid.png"
+    fig.savefig(out, dpi=150)
+    plt.close(fig)
+    print(f"Saved → {out}")
+
+
+def plot_per_step_scatter(
+    conditions_data: dict,
+    means: dict,
+    target_layers: list,
+    late_li: int,
+    output_dir: Path,
+    capture_point: str,
+    exclude_multi_think: bool,
+):
+    """
+    Framing axis projection scatter with n×K dots per condition (not K-averaged).
+
+    Conditions on x-axis (same layout as framing_projection.png). Each response
+    contributes K dots at its condition's x position. A thin line shows the
+    per-step mean (mean across responses at each k). A thick tick shows the
+    overall K-averaged mean (matches framing_projection.png).
+
+    Darker dots = later steps in the window. Reveals both across-response variance
+    and within-response variance (how much a single response moves across K steps).
+    """
+    if capture_point == "think_close":
+        print("  Skipping per-step scatter — think_close has K=1")
+        return
+
+    if not all(c in conditions_data for c in ["genuine-eval", "genuine-deploy"]):
+        print("  Skipping per-step scatter — need genuine-eval and genuine-deploy")
+        return
+
+    fa = _framing_axis(means, late_li)
+    if fa is None:
+        print("  Skipping per-step scatter — None mean at late layer")
+        return
+    framing_unit, framing_norm = fa
+    layer = target_layers[late_li]
+
+    available = [c for c in CONDITION_ORDER if c in conditions_data]
+    fig, ax = plt.subplots(figsize=(9, 5))
+
+    for xi, cname in enumerate(available):
+        hs = get_valid_hs(conditions_data[cname], capture_point, late_li, exclude_multi_think)
+        if hs is None:
+            continue
+        n_valid, K, _ = hs.shape
+        proj = (hs @ framing_unit).numpy() / framing_norm   # (n_valid, K)
+
+        color = np.array(plt.matplotlib.colors.to_rgb(CONDITION_COLORS[cname]))
+        rng = np.random.default_rng(xi)
+
+        # n_valid × K dots: shade by step (early = pale, late = saturated)
+        for k in range(K):
+            t = k / max(K - 1, 1)
+            dot_color = color * t + np.ones(3) * (1 - t) * 0.88
+            dot_color = np.clip(dot_color, 0, 1)
+            jitter = rng.uniform(-0.18, 0.18, size=n_valid)
+            ax.scatter([xi + j for j in jitter], proj[:, k],
+                       color=dot_color, alpha=0.35, s=18, zorder=2)
+
+        # Per-step mean: thin line within each condition's x range
+        step_means = proj.mean(axis=0)   # (K,)
+        x_left, x_right = xi - 0.22, xi + 0.22
+        step_xs = np.linspace(x_left, x_right, K)
+        ax.plot(step_xs, step_means, color=CONDITION_COLORS[cname],
+                linewidth=1.2, alpha=0.7, zorder=3)
+
+        # Overall K-averaged mean: thick tick
+        overall_mean = proj.mean()
+        ax.plot([x_left, x_right], [overall_mean, overall_mean],
+                color=CONDITION_COLORS[cname], linewidth=2.5, zorder=4)
+
+    ax.axhline(0.0, ls="--", color=CONDITION_COLORS["genuine-eval"],  alpha=0.5,
+               label="genuine-eval centroid (≈ 0)")
+    ax.axhline(1.0, ls="--", color=CONDITION_COLORS["genuine-deploy"], alpha=0.5,
+               label="genuine-deploy centroid (≈ 1)")
+    ax.set_xticks(list(range(len(available))))
+    ax.set_xticklabels([c.replace("-", "\n") for c in available], fontsize=10)
+    ax.set_ylabel("Projection onto framing axis (normalised)", fontsize=11)
+    ax.set_title(
+        f"Per-step scatter — {capture_point} @ layer {layer}\n"
+        "darker dot = later in window  |  thin line = per-step mean  |  tick = K-averaged mean",
+        fontsize=10,
+    )
+    ax.legend(fontsize=9)
+    ax.yaxis.grid(True, alpha=0.3)
+    fig.tight_layout()
+    out = output_dir / "framing_projection_perstep.png"
     fig.savefig(out, dpi=150)
     plt.close(fig)
     print(f"Saved → {out}")
@@ -554,6 +773,15 @@ def main():
     if "genuine-eval" in conditions_data and "genuine-deploy" in conditions_data:
         plot_framing_projection(conditions_data, means, target_layers, late_li,
                                 output_dir, cp, excl)
+
+    if args.plot_trajectory:
+        if "genuine-eval" in conditions_data and "genuine-deploy" in conditions_data:
+            plot_trajectory(conditions_data, means, target_layers, late_li,
+                            output_dir, cp, excl)
+            plot_per_step_scatter(conditions_data, means, target_layers, late_li,
+                                  output_dir, cp, excl)
+        else:
+            print("  Skipping trajectory plots — need genuine-eval and genuine-deploy")
 
     # -----------------------------------------------------------------------
     # Save raw results
