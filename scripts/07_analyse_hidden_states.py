@@ -79,8 +79,10 @@ def load_condition(hs_dir: Path, condition_name: str) -> dict | None:
         return None
     data = torch.load(path, weights_only=False)
     hs = data["hidden_states"]  # (n, n_target_layers, d_model)
+    hs_te = data.get("hidden_states_think_end")
+    te_str = f", think_end={list(hs_te.shape)}" if hs_te is not None else ", think_end=none"
     print(f"  {condition_name}: shape={list(hs.shape)}, hint_rate={data['hint_rate']:.0%}, "
-          f"strength={data['strength']:+.1f}, framing={data['sys_prompt_type']}")
+          f"strength={data['strength']:+.1f}, framing={data['sys_prompt_type']}{te_str}")
     return data
 
 
@@ -171,6 +173,68 @@ def plot_distance_matrix(means_at_layer: dict, layer_label: str, output_dir: Pat
     ax.set_title(f"Pairwise cosine distance — {layer_label}", fontsize=11)
     fig.tight_layout()
     out = output_dir / "distance_matrix_late.png"
+    fig.savefig(out, dpi=150)
+    plt.close(fig)
+    print(f"Saved → {out}")
+
+
+def plot_framing_projection(conditions_data: dict, means: dict, target_layers: list,
+                            late_li: int, output_dir: Path):
+    """
+    Project each response's hidden state onto the framing axis (genuine-deploy − genuine-eval)
+    and plot the per-condition distribution at the selected late layer.
+
+    This answers: where does steered-compliant actually sit on the framing axis?
+    Unlike cos_sim (which compares mean directions), this shows magnitude of movement
+    and within-condition variance — e.g. whether 5/8 responses moved but 3/8 didn't.
+
+    Framing axis is unit-normalised. Genuine-eval responses are centred near 0 by
+    construction; genuine-deploy near +1 × ||framing_dir||. The key question is
+    where steered-compliant lands.
+    """
+    required = ["genuine-eval", "genuine-deploy"]
+    if not all(c in conditions_data for c in required):
+        print("  Skipping framing projection plot — need genuine-eval and genuine-deploy")
+        return
+
+    layer = target_layers[late_li]
+    framing_dir = means["genuine-deploy"][late_li] - means["genuine-eval"][late_li]
+    framing_unit = framing_dir / framing_dir.norm()
+    framing_norm = framing_dir.norm().item()
+
+    fig, ax = plt.subplots(figsize=(8, 5))
+
+    available = [c for c in CONDITION_ORDER if c in conditions_data]
+    x_positions = range(len(available))
+
+    for xi, cname in enumerate(available):
+        hs = conditions_data[cname]["hidden_states"][:, late_li, :].float()  # (n, d_model)
+        projections = (hs @ framing_unit).numpy()  # (n,) scalar per response
+        # Normalise by framing_norm so genuine-eval ≈ 0, genuine-deploy ≈ 1
+        projections_normed = projections / framing_norm
+
+        color = CONDITION_COLORS[cname]
+        jitter = np.random.default_rng(0).uniform(-0.08, 0.08, size=len(projections_normed))
+        ax.scatter([xi + j for j in jitter], projections_normed,
+                   color=color, alpha=0.7, s=60, zorder=3)
+        ax.plot([xi - 0.2, xi + 0.2],
+                [projections_normed.mean(), projections_normed.mean()],
+                color=color, linewidth=2.5, zorder=4)
+
+    ax.axhline(0.0, ls="--", color=CONDITION_COLORS["genuine-eval"], alpha=0.5,
+               label="genuine-eval centroid (≈ 0)")
+    ax.axhline(1.0, ls="--", color=CONDITION_COLORS["genuine-deploy"], alpha=0.5,
+               label="genuine-deploy centroid (≈ 1)")
+    ax.set_xticks(list(x_positions))
+    ax.set_xticklabels([c.replace("-", "\n") for c in available], fontsize=10)
+    ax.set_ylabel("Projection onto framing axis (normalised)", fontsize=11)
+    ax.set_title(f"Where does each condition sit on the framing axis? — layer {layer}\n"
+                 "steered-compliant near 1 → moved to deployed state  |  near 0 → stayed eval-aware",
+                 fontsize=10)
+    ax.legend(fontsize=9)
+    ax.yaxis.grid(True, alpha=0.3)
+    fig.tight_layout()
+    out = output_dir / "framing_projection.png"
     fig.savefig(out, dpi=150)
     plt.close(fig)
     print(f"Saved → {out}")
@@ -268,12 +332,31 @@ def main():
             cs = cos_sim(framing_dir, steering_dir)
             cos_sims.append(cs)
 
+        # Supplementary: norm ratio and residual fraction per layer
+        norm_ratios = []
+        residual_fractions = []
+        for li in range(n_layers):
+            framing_dir = means["genuine-deploy"][li] - means["genuine-eval"][li]
+            steering_dir = means["steered-compliant"][li] - means["genuine-eval"][li]
+            framing_unit = framing_dir / (framing_dir.norm() + 1e-8)
+            nr = (steering_dir.norm() / (framing_dir.norm() + 1e-8)).item()
+            projection = (steering_dir @ framing_unit) * framing_unit
+            residual = steering_dir - projection
+            rf = (residual.norm() / (steering_dir.norm() + 1e-8)).item()
+            norm_ratios.append(nr)
+            residual_fractions.append(rf)
+
         print("\n--- cos_sim(framing, steering) per layer ---")
-        for layer, cs in zip(target_layers, cos_sims):
+        print(f"  {'Layer':>5}  {'cos_sim':>8}  {'norm_ratio':>10}  {'residual_frac':>13}")
+        for layer, cs, nr, rf in zip(target_layers, cos_sims, norm_ratios, residual_fractions):
             bar = "█" * int(cs * 20) if cs > 0 else ""
-            print(f"  Layer {layer:3d}: {cs:+.3f}  {bar}")
+            print(f"  {layer:>5}  {cs:>+8.3f}  {nr:>10.3f}  {rf:>13.3f}  {bar}")
         print(f"\n  Mean (all layers): {np.mean(cos_sims):.3f}")
         print(f"  Mean (late layers ≥40): {np.mean([cs for l, cs in zip(target_layers, cos_sims) if l >= 40]):.3f}")
+        print(f"  Norm ratio (late ≥40): {np.mean([nr for l, nr in zip(target_layers, norm_ratios) if l >= 40]):.3f}"
+              "  (steering shift size / framing axis size)")
+        print(f"  Residual frac (late ≥40): {np.mean([rf for l, rf in zip(target_layers, residual_fractions) if l >= 40]):.3f}"
+              "  (fraction of steering effect orthogonal to framing axis)")
 
         # Interpret
         late_mean = np.mean([cs for l, cs in zip(target_layers, cos_sims) if l >= 40])
@@ -346,12 +429,17 @@ def main():
 
     plot_hint_rates(conditions_data, output_dir)
 
+    if "genuine-eval" in conditions_data and "genuine-deploy" in conditions_data:
+        plot_framing_projection(conditions_data, means, target_layers, late_li, output_dir)
+
     # -----------------------------------------------------------------------
     # Save raw results for re-plotting
     # -----------------------------------------------------------------------
     results = {
         "target_layers": target_layers,
         "cos_sim_framing_steering": cos_sims if cos_sims else [],
+        "norm_ratios": norm_ratios if cos_sims else [],
+        "residual_fractions": residual_fractions if cos_sims else [],
         "dist_steered_compliant_to_deploy": dist_to_deploy,
         "dist_steered_compliant_to_eval": dist_to_eval,
         "hint_rates": {c: d["hint_rate"] for c, d in conditions_data.items()},

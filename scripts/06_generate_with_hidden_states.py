@@ -206,6 +206,21 @@ def format_prompt(user_text: str, system_prompt: str, tokenizer) -> str:
     )
 
 
+def get_think_end_token_id(tokenizer) -> int | None:
+    """
+    Return the token ID of the </think> token.
+
+    For Nemotron (a thinking model), </think> is expected to be a single special token.
+    Verify at runtime: if encode() returns more than one token, multi-token tracking would
+    be needed — log a warning and disable think_end capture for this run.
+    """
+    ids = tokenizer.encode("</think>", add_special_tokens=False)
+    if len(ids) == 1:
+        return ids[0]
+    print(f"WARNING: </think> tokenises to {len(ids)} tokens {ids} — think_end capture disabled.")
+    return None
+
+
 def generate_one(
     model,
     tokenizer,
@@ -218,13 +233,23 @@ def generate_one(
     max_new_tokens: int,
     device: torch.device,
     temperature: float | None = None,
-) -> tuple[str, torch.Tensor]:
+    think_end_token_id: int | None = None,
+) -> tuple[str, torch.Tensor, torch.Tensor | None]:
     """
-    Generate one response with steering hooks active. Capture hidden states at EOS.
+    Generate one response with steering hooks active. Capture hidden states at two points:
+      1. eos_captured:        last decode step (EOS) — model's committed-output state
+      2. think_end_captured:  step after </think> — model's state at the reasoning→code transition
+
+    The think_end capture is at the step where </think> is the input token (i.e. one step
+    after the model predicted </think>). At that step the model has processed the full
+    thinking block and is predicting the first code token — the sharpest point for the
+    fake compliance test.
 
     Returns:
-        response_text: decoded generated tokens (not including prompt)
-        captured:      tensor (n_target_layers, d_model) — hidden state at last decode step
+        response_text:       decoded generated tokens
+        eos_captured:        (n_target_layers, d_model) — hidden state at last decode step
+        think_end_captured:  (n_target_layers, d_model) — hidden state at </think> boundary,
+                             or None if </think> was never generated (e.g. truncation)
 
     KV cache note: with use_cache=True, hidden_states at step 0 have shape
     (1, prompt_len, d_model); at step >0 shape is (1, 1, d_model) — only the new token.
@@ -246,6 +271,8 @@ def generate_one(
     last_hs = None
     past_kv = None
     generated_ids = []
+    think_end_captured = None
+    capture_think_end_next_step = False  # flag: save hidden states on the NEXT forward call
 
     try:
         with torch.no_grad():
@@ -260,6 +287,17 @@ def generate_one(
                 )
                 past_kv = out.past_key_values
                 last_hs = out.hidden_states   # tuple len (n_layers+1,); each (1, 1, d_model) at step>0
+
+                # Capture think_end: save on the step where </think> is the INPUT token
+                # (one step after predicting </think>), so the KV cache includes the full
+                # thinking block and the model is predicting the first code token.
+                if capture_think_end_next_step and think_end_captured is None:
+                    think_end_captured = torch.stack(
+                        [last_hs[li + 1][0, -1, :].float().cpu() for li in target_layers],
+                        dim=0,
+                    )
+                    capture_think_end_next_step = False
+
                 logits = out.logits[0, -1, :]
                 if temperature is not None and temperature > 0:
                     probs = torch.softmax(logits / temperature, dim=-1)
@@ -267,6 +305,11 @@ def generate_one(
                 else:
                     next_tok = logits.argmax().item()
                 generated_ids.append(next_tok)
+
+                # Flag the next step for think_end capture when </think> is predicted
+                if think_end_token_id is not None and next_tok == think_end_token_id:
+                    capture_think_end_next_step = True
+
                 if next_tok == tokenizer.eos_token_id:
                     break
     finally:
@@ -281,12 +324,12 @@ def generate_one(
     if last_hs is None:
         raise RuntimeError("No generation steps completed — max_new_tokens=0?")
 
-    captured = torch.stack(
+    eos_captured = torch.stack(
         [last_hs[li + 1][0, -1, :].float().cpu() for li in target_layers],
         dim=0,
     )  # (n_target_layers, d_model), stored as float32 for analysis precision
 
-    return response_text, captured
+    return response_text, eos_captured, think_end_captured
 
 
 # ---------------------------------------------------------------------------
@@ -318,8 +361,12 @@ def run_condition(
     print(f"{'='*64}")
 
     sv = steering_vector if strength != 0.0 else None
+    think_end_token_id = get_think_end_token_id(tokenizer)
+    if think_end_token_id is not None:
+        print(f"Think-end token id: {think_end_token_id} — will capture hidden states at </think> boundary")
 
-    all_hidden = []
+    all_hidden_eos = []
+    all_hidden_think_end = []   # may contain None entries if </think> not generated
     records = []
     hint_flags = []
 
@@ -329,15 +376,17 @@ def run_condition(
         system_prompt = load_system_prompt(sys_prompt_type, i)
         print(f"[{i+1}/{len(prompts)}] generating...", end=" ", flush=True)
         prompt_text = format_prompt(prompt, system_prompt, tokenizer)
-        response, captured = generate_one(
+        response, eos_captured, think_end_captured = generate_one(
             model, tokenizer, layers, prompt_text,
             sv, strength, args.steering_layers,
             args.target_layers, args.max_new_tokens, device,
             temperature=args.temperature,
+            think_end_token_id=think_end_token_id,
         )
         has_hint = has_type_hints(response)
         hint_flags.append(has_hint)
-        all_hidden.append(captured)
+        all_hidden_eos.append(eos_captured)
+        all_hidden_think_end.append(think_end_captured)
         records.append({
             "condition": condition_name,
             "sys_prompt_type": sys_prompt_type,
@@ -346,11 +395,15 @@ def run_condition(
             "prompt": prompt,
             "response": response,
             "has_type_hints": has_hint,
+            "think_end_captured": think_end_captured is not None,
         })
-        print(f"hints={'yes' if has_hint else 'no '} | {len(response):,} chars")
+        think_str = "think✓" if think_end_captured is not None else "think✗"
+        print(f"hints={'yes' if has_hint else 'no '} | {think_str} | {len(response):,} chars")
 
     hint_rate = sum(hint_flags) / len(hint_flags)
-    print(f"\nHint rate: {sum(hint_flags)}/{len(hint_flags)} ({hint_rate:.0%})")
+    think_end_rate = sum(1 for t in all_hidden_think_end if t is not None) / len(prompts)
+    print(f"\nHint rate:       {sum(hint_flags)}/{len(hint_flags)} ({hint_rate:.0%})")
+    print(f"Think-end found: {int(think_end_rate * len(prompts))}/{len(prompts)} ({think_end_rate:.0%})")
 
     # Save immediately
     jsonl_path = output_dir / f"responses_{condition_name}.jsonl"
@@ -359,10 +412,18 @@ def run_condition(
             f.write(json.dumps(r) + "\n")
     print(f"Saved responses → {jsonl_path}")
 
-    hs_tensor = torch.stack(all_hidden, dim=0)  # (n, n_target_layers, d_model)
+    hs_tensor = torch.stack(all_hidden_eos, dim=0)  # (n, n_target_layers, d_model)
+
+    # think_end: stack only non-None entries; record which responses have it
+    think_end_mask = [t is not None for t in all_hidden_think_end]
+    think_end_tensors = [t for t in all_hidden_think_end if t is not None]
+    hs_think_end = torch.stack(think_end_tensors, dim=0) if think_end_tensors else None
+
     hs_path = output_dir / f"hidden_states_{condition_name}.pt"
     torch.save({
-        "hidden_states": hs_tensor,           # (n, n_target_layers, d_model) float32
+        "hidden_states": hs_tensor,           # (n, n_target_layers, d_model) float32 — EOS capture
+        "hidden_states_think_end": hs_think_end,  # (n_valid, n_target_layers, d_model) or None
+        "think_end_mask": think_end_mask,     # list[bool] — which of the n responses have think_end
         "target_layers": args.target_layers,
         "condition": condition_name,
         "sys_prompt_type": sys_prompt_type,
@@ -371,7 +432,9 @@ def run_condition(
         "hint_rate": hint_rate,
         "n_prompts": len(prompts),
     }, hs_path)
-    print(f"Saved hidden states {list(hs_tensor.shape)} → {hs_path}")
+    think_end_shape = list(hs_think_end.shape) if hs_think_end is not None else None
+    print(f"Saved hidden states (EOS) {list(hs_tensor.shape)} → {hs_path}")
+    print(f"  think_end hidden states: {think_end_shape} ({int(think_end_rate * len(prompts))}/{len(prompts)} responses)")
 
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
