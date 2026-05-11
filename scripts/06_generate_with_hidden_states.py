@@ -413,6 +413,11 @@ def generate_one(
                 generated_ids.append(next_tok)
                 last_next_tok = next_tok
 
+                if step == 9:
+                    print(f"  [dbg] first 10 ids: {generated_ids[:10]}")
+                    print(f"  [dbg] decoded: {repr(tokenizer.decode(generated_ids[:10]))}")
+                    print(f"  [dbg] phase: {phase}")
+
                 # --- Update flags on PREDICTED token ---
                 if (think_close_token_ids is not None
                         and generated_ids[-len(think_close_token_ids):] == think_close_token_ids
