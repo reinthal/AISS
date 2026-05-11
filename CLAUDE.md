@@ -395,6 +395,7 @@ for l in range(40, 80):
 **Related work**:
 - arXiv:2603.21396 ("Mechanisms of Introspective Awareness"): models achieve 10–63% emergent detection of injected concept vectors; mechanism is a two-stage nonlinear circuit at ~70% depth; latent capacity far exceeds expressed behaviour
 - arXiv:2511.21399 ("Steering Awareness: Models Can Be Trained to Detect"): LoRA fine-tuning achieves 95.5% detection; detection does NOT lead to resistance (higher steering success observed); mechanism is progressive rotation of perturbations across layers
+- Anthropic, "Natural Language Autoencoders" (2025): NLAs detected eval-awareness in Claude in 16–26% of test scenarios vs <1% in real use; provides natural language labels for what activations encode. See Extension 3 for how this fits as a follow-up to 2c.
 
 **Hardware note**: Script 06 uses PyTorch forward hooks (not nnsight). Batch size is effectively 1 (one response at a time). H200 required for bf16; fits comfortably at ~103–105 GB VRAM.
 
@@ -488,6 +489,18 @@ UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/06_generat
 # If cos_sim(framing, steering_at_-0.6) ≈ -cos_sim(framing, steering_at_+0.6):
 # → bidirectional movement on a single representational axis → real internal direction
 ```
+
+### Extension 3: Natural Language Autoencoders (NLAs) — qualitative smoking gun
+
+**Source**: Anthropic, "Natural Language Autoencoders" (2025). Directly relevant: they used NLAs to detect eval-awareness in Claude, finding it in 16–26% of test scenarios vs <1% in real usage — exactly the phenomenon studied here.
+
+**What NLAs add**: instead of asking "do hidden states point in the eval-awareness direction?" (what script 07 does geometrically), an NLA asks "what does the model's internal state *say* it's thinking?" An Activation Verbalizer (AV) converts activations to natural language; an Activation Reconstructor (AR) validates quality by reconstructing the original activation from the description. If a steered model's late-layer activations verbalize to "this looks like an evaluation context" despite compliant output, that's qualitatively stronger than a cosine similarity score.
+
+**Why this is the right follow-up to Extension 2c, not a replacement**: script 07 gives you a fast geometric signal (one pod session). If that signal shows dissociation (steered activations don't match genuine-deploy activations), NLAs provide the interpretable *label* for what the residual difference encodes. The combination — geometric measure + NLA label — would be the full "faking compliance" evidence chain.
+
+**Practical prerequisite**: Anthropic's AV/AR was trained on Claude activations, not Nemotron. Would require training a new AV on Nemotron 49B's hidden states, using Extension 2c's captured activations as training data. Non-trivial but tractable given the hidden states already captured by script 06. Alternatively, use Nemotron's visible CoT as a weaker proxy (already partially done in script 04).
+
+**Candidate research question for a follow-up paper**: "Do NLAs detect residual eval-awareness in a model organism trained to deceive, and does this persist under activation steering?"
 
 ## Environment Variables (.env file, not committed)
 ```
