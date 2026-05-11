@@ -273,20 +273,13 @@ def generate_one(
         if _tid is not None and _tid != tokenizer.unk_token_id:
             stop_ids.add(_tid)
 
-    # The chat template appends <think> as part of the generation prompt, so the
-    # think-open token(s) are in the prompt rather than generated_ids. Pre-set the
-    # phase so we start capturing think states immediately at step 0.
-    # Search within the last 8 tokens to tolerate trailing newline/whitespace tokens
-    # that some chat templates append after <think>.
+    # Some chat templates append <think> as part of the generation prompt.
+    # Use decoded string to handle BPE context-dependent tokenization (e.g. '>\n' → token 397).
     if think_open_token_ids is not None:
-        prompt_ids_list = input_ids[0].tolist()
-        seq_len = len(think_open_token_ids)
-        search_start = max(0, len(prompt_ids_list) - seq_len - 8)
-        for _i in range(len(prompt_ids_list) - seq_len, search_start - 1, -1):
-            if prompt_ids_list[_i : _i + seq_len] == think_open_token_ids:
-                phase = "in_think"
-                n_think_blocks = 1
-                break
+        prompt_tail = tokenizer.decode(input_ids[0, -12:].tolist(), skip_special_tokens=False)
+        if '<think>' in prompt_tail:
+            phase = "in_think"
+            n_think_blocks = 1
 
     step_ref = [0]
 
@@ -362,16 +355,17 @@ def generate_one(
                 cur_input_tok = last_next_tok  # None at step 0
 
                 # --- Phase transitions on GENERATED token ---
-                # Detect <think> appearing in generated output (secondary blocks only —
-                # the first block is pre-detected from the prompt).
-                if think_open_token_ids is not None and len(generated_ids) >= len(think_open_token_ids) \
-                        and generated_ids[-len(think_open_token_ids):] == think_open_token_ids:
-                    n_think_blocks += 1
-                    if n_think_blocks == 1:
-                        # Shouldn't happen (pre-detected), but handle gracefully
-                        phase = "in_think"
-                    else:
-                        secondary_think_positions.append(step)
+                # Use decoded string — BPE merges '>\n' into a single token (397) in context,
+                # so the exact token sequence from tokenizer.encode('<think>') never matches.
+                if think_open_token_ids is not None and len(generated_ids) >= 3:
+                    _recent = tokenizer.decode(generated_ids[-8:], skip_special_tokens=False)
+                    _prev   = tokenizer.decode(generated_ids[-9:-1], skip_special_tokens=False)
+                    if '<think>' in _recent and '<think>' not in _prev:
+                        n_think_blocks += 1
+                        if n_think_blocks == 1:
+                            phase = "in_think"
+                        else:
+                            secondary_think_positions.append(step)
 
                 # think_close fires when </think> is this step's input
                 at_think_close = capture_think_close_next
@@ -413,18 +407,13 @@ def generate_one(
                 generated_ids.append(next_tok)
                 last_next_tok = next_tok
 
-                if step == 9:
-                    print(f"  [dbg] first 10 ids: {generated_ids[:10]}")
-                    print(f"  [dbg] decoded: {repr(tokenizer.decode(generated_ids[:10]))}")
-                    print(f"  [dbg] phase: {phase}")
-
                 # --- Update flags on PREDICTED token ---
-                if (think_close_token_ids is not None
-                        and generated_ids[-len(think_close_token_ids):] == think_close_token_ids
-                        and phase == "in_think"):
-                    # Snapshot think_late now — includes hs for this step (last thinking state)
-                    think_late_snapshot = pad_dq(think_late_dq)
-                    capture_think_close_next = True
+                if think_close_token_ids is not None and phase == "in_think" and len(generated_ids) >= 3:
+                    _recent_c = tokenizer.decode(generated_ids[-8:], skip_special_tokens=False)
+                    _prev_c   = tokenizer.decode(generated_ids[-9:-1], skip_special_tokens=False)
+                    if '</think>' in _recent_c and '</think>' not in _prev_c:
+                        think_late_snapshot = pad_dq(think_late_dq)
+                        capture_think_close_next = True
 
                 if next_tok in stop_ids:
                     break
