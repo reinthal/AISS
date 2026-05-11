@@ -279,7 +279,9 @@ def steer_and_capture(
                 
                 perturb = (alpha * steering_vector).to(device)
                 for li in steering_layers:
-                    apply_steering_to_layer(layers[li], perturb[li], full_mask)
+                    out_proxy = layers[li].output[0]
+                    mask_expanded = full_mask.unsqueeze(-1)
+                    layers[li].output[0][:, :, :] = out_proxy + mask_expanded * perturb[li]
 
             # Capture windows
             te_hs = [layers[li].output[0][0, te_start:te_end, :].save() for li in target_layers]
@@ -310,7 +312,9 @@ def steer_and_capture(
                 full_mask = torch.logical_or(user_mask, gen_mask)
                 perturb = (alpha * steering_vector).to(device)
                 for li in steering_layers:
-                    apply_steering_to_layer(layers[li], perturb[li], full_mask)
+                    out_proxy = layers[li].output[0]
+                    mask_expanded = full_mask.unsqueeze(-1)
+                    layers[li].output[0][:, :, :] = out_proxy + mask_expanded * perturb[li]
                     
             ol_hs = [layers[li].output[0][0, ol_start:ol_end, :].save() for li in target_layers]
             
