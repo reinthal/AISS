@@ -367,6 +367,14 @@ def generate_one(
                         else:
                             secondary_think_positions.append(step)
 
+                if step == 3:
+                    _d_recent = tokenizer.decode(generated_ids[-8:], skip_special_tokens=False)
+                    _d_prev   = tokenizer.decode(generated_ids[-9:-1], skip_special_tokens=False)
+                    print(f"  [dbg step3] ids={generated_ids[:5]}")
+                    print(f"  [dbg step3] recent={repr(_d_recent)}")
+                    print(f"  [dbg step3] prev  ={repr(_d_prev)}")
+                    print(f"  [dbg step3] phase={phase}  n_think_blocks={n_think_blocks}  te_buf={len(think_early_buf)}")
+
                 # think_close fires when </think> is this step's input
                 at_think_close = capture_think_close_next
                 if capture_think_close_next:
