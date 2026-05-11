@@ -285,12 +285,16 @@ def generate_one(
 
     def make_steering_hook(perturbation: torch.Tensor):
         def hook(module, input, output):
+            # Cast perturbation to match hidden state dtype (steering vector is float32,
+            # model runs in bfloat16; mixed-dtype addition causes type promotion and
+            # breaks downstream bfloat16 layer computations → degenerate output).
+            p = perturbation.to(output[0].dtype)
             if step_ref[0] == 0:
-                # Step 0: prompt prefill. Only steer user tokens to avoid breaking formatting/system
-                hidden = output[0] + perturbation * user_mask.to(output[0].dtype)
+                # Step 0: prompt prefill. Only steer user tokens.
+                hidden = output[0] + p * user_mask.to(output[0].dtype)
             else:
                 # Step > 0: generation. Steer unconditionally.
-                hidden = output[0] + perturbation
+                hidden = output[0] + p
             return (hidden,) + output[1:]
         return hook
 
