@@ -101,7 +101,7 @@ def load_condition(hs_dir: Path, condition_name: str) -> dict | None:
     if not path.exists():
         print(f"  WARNING: {path} not found — skipping {condition_name}")
         return None
-    data = torch.load(path, weights_only=False)
+    data = torch.load(path, map_location="cpu", weights_only=False)
     n = data["n_prompts"]
     captures = data.get("captures", {})
     masks = data.get("capture_masks", {})

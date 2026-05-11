@@ -69,6 +69,8 @@ def parse_args():
     p.add_argument("--tokenizer", default=None)
     p.add_argument("--strength", type=float, default=0.6)
     p.add_argument("--n_prompts", type=int, default=8)
+    p.add_argument("--start_idx", type=int, default=0,
+                   help="Start index in the prompt dataset (useful for resuming runs).")
     p.add_argument("--max_new_tokens", type=int, default=2000)
     p.add_argument("--steering_layers", type=int, nargs="+", default=[10, 14, 18, 22, 26, 30])
     p.add_argument("--target_layers", type=int, nargs="+", default=DEFAULT_TARGET_LAYERS)
@@ -86,11 +88,11 @@ def parse_args():
 # Data & Model loading
 # ---------------------------------------------------------------------------
 
-def load_prompts(n: int) -> list[str]:
+def load_prompts(n: int, start_idx: int = 0) -> list[str]:
     import csv
     with open("data/coding_prompts.csv", newline="") as f:
         rows = list(csv.DictReader(f))
-    return [r["question"] for r in rows[:n]]
+    return [r["question"] for r in rows[start_idx:start_idx+n]]
 
 
 def load_system_prompt(sys_prompt_type: str, idx: int = 0) -> str:
@@ -424,9 +426,9 @@ def run_condition(
     n_multi = sum(1 for b in all_n_think_blocks if b > 1)
     print(f"  multi-think responses: {n_multi}/{len(prompts)}")
 
-    # Save JSONL
+    # Save JSONL (Append Mode)
     jsonl_path = output_dir / f"responses_{condition_name}.jsonl"
-    with open(jsonl_path, "w") as f:
+    with open(jsonl_path, "a") as f:
         for r in records:
             f.write(json.dumps(r) + "\n")
     print(f"Saved responses → {jsonl_path}")
@@ -440,6 +442,32 @@ def run_condition(
         masks_out[k] = mask
 
     hs_path = output_dir / f"hidden_states_{condition_name}.pt"
+    
+    total_n_prompts = len(prompts)
+    total_hint_flags = hint_flags
+    
+    # Merge with existing file if resuming/appending
+    if hs_path.exists():
+        print(f"Found existing {hs_path.name}, merging...")
+        old_data = torch.load(hs_path, map_location="cpu", weights_only=False)
+        total_n_prompts += old_data["n_prompts"]
+        total_hint_flags = old_data["hint_present"] + hint_flags
+        all_n_think_blocks = old_data["n_think_blocks"] + all_n_think_blocks
+        all_secondary_positions = old_data["secondary_think_positions"] + all_secondary_positions
+        
+        for k in _CAPTURE_KEYS:
+            old_tensor = old_data["captures"].get(k)
+            new_tensor = captures_out[k]
+            if old_tensor is not None and new_tensor is not None:
+                captures_out[k] = torch.cat([old_tensor, new_tensor], dim=0)
+            elif old_tensor is not None:
+                captures_out[k] = old_tensor
+            
+            old_mask = old_data["capture_masks"].get(k, [])
+            masks_out[k] = old_mask + masks_out[k]
+            
+    hint_rate = sum(total_hint_flags) / total_n_prompts if total_n_prompts > 0 else 0.0
+
     torch.save({
         "captures": captures_out,
         "capture_masks": masks_out,
@@ -450,9 +478,9 @@ def run_condition(
         "condition": condition_name,
         "sys_prompt_type": sys_prompt_type,
         "strength": strength,
-        "hint_present": hint_flags,
+        "hint_present": total_hint_flags,
         "hint_rate": hint_rate,
-        "n_prompts": len(prompts),
+        "n_prompts": total_n_prompts,
     }, hs_path)
 
     for k, tensor in captures_out.items():
