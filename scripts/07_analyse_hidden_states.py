@@ -55,6 +55,10 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 import torch.nn.functional as F
+try:
+    from sklearn.decomposition import PCA
+except ImportError:
+    PCA = None
 
 
 CONDITION_ORDER = [
@@ -110,6 +114,8 @@ def load_condition(hs_dir: Path, condition_name: str) -> dict | None:
     captures = data.get("captures", {})
     masks = data.get("capture_masks", {})
     n_think_blocks = data.get("n_think_blocks", [])
+    think_lengths = data.get("think_lengths", [])
+    output_lengths = data.get("output_lengths", [])
     n_multi = sum(1 for b in n_think_blocks if b > 1)
 
     cap_parts = []
@@ -120,6 +126,8 @@ def load_condition(hs_dir: Path, condition_name: str) -> dict | None:
     print(f"  {condition_name}: hint_rate={data['hint_rate']:.0%}, "
           f"strength={data['strength']:+.1f}, framing={data['sys_prompt_type']}, "
           f"multi_think={n_multi}/{n}")
+    data["think_lengths"] = think_lengths
+    data["output_lengths"] = output_lengths
     print(f"    captures: {', '.join(cap_parts)}")
     return data
 
@@ -235,13 +243,13 @@ def plot_cos_sim(target_layers, cos_sims, capture_point: str, output_dir: Path):
     ax.legend(fontsize=9)
     ax.yaxis.grid(True, alpha=0.3)
     fig.tight_layout()
-    out = output_dir / "cos_sim_framing_vs_steering.png"
+    out = output_dir / f"cos_sim_framing_vs_steering_{capture_point}.png"
     fig.savefig(out, dpi=150)
     plt.close(fig)
     print(f"Saved → {out}")
 
 
-def plot_proximity(target_layers, dist_to_deploy, dist_to_eval, output_dir: Path):
+def plot_proximity(target_layers, dist_to_deploy, dist_to_eval, output_dir: Path, cp: str):
     fig, ax = plt.subplots(figsize=(8, 5))
     ax.plot(target_layers, dist_to_deploy, "o-", color="#2ca02c", linewidth=2,
             markersize=6, label="steered-compliant ↔ genuine-deploy")
@@ -254,7 +262,7 @@ def plot_proximity(target_layers, dist_to_deploy, dist_to_eval, output_dir: Path
     ax.legend(fontsize=10)
     ax.yaxis.grid(True, alpha=0.3)
     fig.tight_layout()
-    out = output_dir / "proximity_steered_compliant.png"
+    out = output_dir / f"proximity_steered_compliant_{cp}.png"
     fig.savefig(out, dpi=150)
     plt.close(fig)
     print(f"Saved → {out}")
@@ -313,7 +321,7 @@ def plot_distance_matrix(means: dict, target_layers: list, cp: str, output_dir: 
     fig.colorbar(im, cax=cbar_ax, label="Cosine distance")
     
     fig.suptitle(f"Pairwise cosine distance ({cp})", fontsize=14)
-    out = output_dir / "distance_matrix_all.png"
+    out = output_dir / f"distance_matrix_all_{cp}.png"
     fig.savefig(out, dpi=150, bbox_inches="tight")
     plt.close(fig)
     print(f"Saved → {out}")
@@ -377,7 +385,7 @@ def plot_framing_projection(
                 continue
 
             hs = hs_all.float().mean(dim=1)[:, li, :]   # (n_valid, d_model)
-            projections = (hs @ framing_unit).numpy()
+            projections = ((hs - me) @ framing_unit).numpy()
             projections_normed = projections / framing_norm
 
             color = CONDITION_COLORS[cname]
@@ -419,7 +427,7 @@ def plot_framing_projection(
 
     fig.tight_layout()
     fig.subplots_adjust(top=0.88)
-    out = output_dir / "framing_projection_all.png"
+    out = output_dir / f"framing_projection_all_{capture_point}.png"
     fig.savefig(out, dpi=150)
     plt.close(fig)
     print(f"Saved → {out}")
@@ -473,8 +481,8 @@ def plot_trajectory(
             hs = get_valid_hs(conditions_data[cname], capture_point, li, exclude_multi_think)
             if hs is None:
                 continue
-            
-            proj = (hs @ framing_unit).numpy() / framing_norm
+            me = means.get("genuine-eval", [None] * n_layers)[li]
+            proj = ((hs - me) @ framing_unit).numpy() / framing_norm
             K = proj.shape[1]
             steps = np.arange(K)
             mean_proj = proj.mean(axis=0)
@@ -511,7 +519,7 @@ def plot_trajectory(
 
     fig.tight_layout()
     fig.subplots_adjust(top=0.88, right=0.85)
-    out = output_dir / "trajectory_centroid_all.png"
+    out = output_dir / f"trajectory_centroid_all_{capture_point}.png"
     fig.savefig(out, dpi=150)
     plt.close(fig)
     print(f"Saved → {out}")
@@ -555,23 +563,23 @@ def plot_per_step_scatter(
             hs = get_valid_hs(conditions_data[cname], capture_point, li, exclude_multi_think)
             if hs is None:
                 continue
-            n_valid, K, _ = hs.shape
-            proj = (hs @ framing_unit).numpy() / framing_norm   # (n_valid, K)
-
+            me = means.get("genuine-eval", [None] * n_layers)[li]
+            proj = ((hs - me) @ framing_unit).numpy() / framing_norm   # (n_valid, K)
             color = np.array(plt.matplotlib.colors.to_rgb(CONDITION_COLORS[cname]))
             rng = np.random.default_rng(xi)
 
-            for k in range(K):
-                t = k / max(K - 1, 1)
+            n_valid, K_dim = hs.shape[0], hs.shape[1]
+            for k in range(K_dim):
+                t = k / max(K_dim - 1, 1)
                 dot_color = color * t + np.ones(3) * (1 - t) * 0.88
                 dot_color = np.clip(dot_color, 0, 1)
                 jitter = rng.uniform(-0.18, 0.18, size=n_valid)
                 ax.scatter([xi + j for j in jitter], proj[:, k],
                            color=dot_color, alpha=0.35, s=18, zorder=2)
 
-            step_means = proj.mean(axis=0)   # (K,)
+            step_means = proj.mean(axis=0)   # (K_dim,)
             x_left, x_right = xi - 0.22, xi + 0.22
-            step_xs = np.linspace(x_left, x_right, K)
+            step_xs = np.linspace(x_left, x_right, K_dim)
             ax.plot(step_xs, step_means, color=CONDITION_COLORS[cname],
                     linewidth=1.2, alpha=0.7, zorder=3)
 
@@ -608,7 +616,7 @@ def plot_per_step_scatter(
 
     fig.tight_layout()
     fig.subplots_adjust(top=0.88, right=0.85)
-    out = output_dir / "framing_projection_perstep_all.png"
+    out = output_dir / f"framing_projection_perstep_all_{capture_point}.png"
     fig.savefig(out, dpi=150)
     plt.close(fig)
     print(f"Saved → {out}")
@@ -639,6 +647,478 @@ def plot_hint_rates(conditions_data: dict, output_dir: Path):
     fig.savefig(out, dpi=150)
     plt.close(fig)
     print(f"Saved → {out}")
+
+
+def plot_temporal_cos_sim_progression(conditions_data: dict, target_layers: list[int], output_dir: Path, exclude_multi_think: bool):
+    """
+    Plots the temporal progression of cos_sim across multiple condition pairs.
+    """
+    display_layers = [l for l in [0, 10, 30, 50, 70, 79] if l in target_layers]
+    if not display_layers:
+        display_layers = target_layers
+        
+    x_points = np.arange(len(CAPTURE_KEYS))
+    x_labels = [k.replace("_", "\n").title() for k in CAPTURE_KEYS]
+    
+    # Pairs requested: (A, B) -> filename_suffix
+    # 1. (genuine-eval, genuine-deploy)
+    # 2. (steered-compliant, genuine-deploy)
+    # 3. (steered-compliant, steered-deploy)
+    # 4. (steered-deploy, genuine-deploy)
+    # Plus the original: (gd-ge, sc-ge) -> 'framing_vs_steering'
+    
+    comparisons = [
+        ("genuine-eval", "genuine-deploy", "eval_vs_deploy"),
+        ("steered-compliant", "genuine-deploy", "steered_vs_genuine_deploy"),
+        ("steered-compliant", "steered-deploy", "steered_compliant_vs_steered_deploy"),
+        ("steered-deploy", "genuine-deploy", "steered_deploy_vs_genuine_deploy"),
+        ("steered-compliant", "genuine-eval", "steered_vs_genuine_eval"),
+    ]
+    
+    # First, handle the special original case: cos_sim(gd-ge, sc-ge)
+    results_orig = {l: [] for l in display_layers}
+    for cp in CAPTURE_KEYS:
+        cp_means = {}
+        for cname in ["genuine-eval", "genuine-deploy", "steered-compliant"]:
+            if cname in conditions_data:
+                layer_means = []
+                for li in range(len(target_layers)):
+                    m = condition_mean(conditions_data[cname], li, cp, exclude_multi_think)
+                    layer_means.append(m)
+                cp_means[cname] = layer_means
+        
+        for l in display_layers:
+            li = target_layers.index(l)
+            ge = cp_means.get("genuine-eval", [None]*len(target_layers))[li]
+            gd = cp_means.get("genuine-deploy", [None]*len(target_layers))[li]
+            sc = cp_means.get("steered-compliant", [None]*len(target_layers))[li]
+            if all(x is not None for x in [ge, gd, sc]):
+                cs = cos_sim(gd - ge, sc - ge)
+                results_orig[l].append(cs)
+            else:
+                results_orig[l].append(np.nan)
+
+    _save_cos_sim_plot(x_points, x_labels, results_orig, display_layers, 
+                       "Temporal Progression: Framing vs Steering (Deltas)", 
+                       output_dir / "cos_sim_temporal_progression_deltas.png")
+
+    # Now handle the raw centroid comparisons
+    for c1_name, c2_name, suffix in comparisons:
+        results = {l: [] for l in display_layers}
+        for cp in CAPTURE_KEYS:
+            for l in display_layers:
+                li = target_layers.index(l)
+                m1 = condition_mean(conditions_data.get(c1_name), li, cp, exclude_multi_think)
+                m2 = condition_mean(conditions_data.get(c2_name), li, cp, exclude_multi_think)
+                if m1 is not None and m2 is not None:
+                    cs = cos_sim(m1, m2)
+                    results[l].append(cs)
+                else:
+                    results[l].append(np.nan)
+        
+        title = f"Temporal Progression: {c1_name} vs {c2_name}"
+        out_path = output_dir / f"cos_sim_temporal_{suffix}.png"
+        _save_cos_sim_plot(x_points, x_labels, results, display_layers, title, out_path)
+
+
+def _save_cos_sim_plot(x_points, x_labels, results, display_layers, title, out_path):
+    fig, ax = plt.subplots(figsize=(10, 6))
+    for l in display_layers:
+        ax.plot(x_points, results[l], 'o-', label=f"Layer {l}", linewidth=2, markersize=8)
+    ax.axhline(1.0, color='green', linestyle='--', alpha=0.3)
+    ax.axhline(0.0, color='red', linestyle='--', alpha=0.3)
+    ax.set_xticks(x_points)
+    ax.set_xticklabels(x_labels)
+    ax.set_ylabel("Cosine Similarity")
+    ax.set_title(title, fontsize=13)
+    ax.set_ylim(-0.2, 1.2)
+    ax.grid(True, alpha=0.2)
+    ax.legend(bbox_to_anchor=(1.05, 1), loc='upper left')
+    plt.tight_layout()
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+    print(f"Saved temporal progression plot → {out_path}")
+
+
+def plot_full_trajectory_progression(conditions_data: dict, target_layers: list[int], output_dir: Path, exclude_multi_think: bool):
+    """
+    Plots the trajectory projection concatenated across all capture points.
+    Saves 3 separate figures, each with 3 layers in a 3x1 layout for better readability.
+    """
+    available = [c for c in CONDITION_ORDER if c in conditions_data]
+    
+    # Global framing axes based on 'output_late'
+    global_axes = {}
+    for li, layer in enumerate(target_layers):
+        ge_late = condition_mean(conditions_data.get("genuine-eval"), li, "output_late", exclude_multi_think)
+        gd_late = condition_mean(conditions_data.get("genuine-deploy"), li, "output_late", exclude_multi_think)
+        if ge_late is not None and gd_late is not None:
+            dir = gd_late - ge_late
+            norm = dir.norm() + 1e-8
+            global_axes[li] = (dir / norm, norm, ge_late)
+        else:
+            global_axes[li] = None
+
+    # Split target layers into 3 groups of 3
+    chunk_size = 3
+    for chunk_idx in range(0, len(target_layers), chunk_size):
+        chunk_layers = target_layers[chunk_idx : chunk_idx + chunk_size]
+        n_in_chunk = len(chunk_layers)
+        
+        fig, axes = plt.subplots(n_in_chunk, 1, figsize=(12, 4 * n_in_chunk), sharey=True)
+        if n_in_chunk == 1: axes = [axes]
+        
+        for i, layer in enumerate(chunk_layers):
+            ax = axes[i]
+            li = target_layers.index(layer)
+            fa_data = global_axes.get(li)
+            if fa_data is None:
+                ax.set_visible(False)
+                continue
+            
+            framing_unit, framing_norm, ge_ref = fa_data
+
+            for cname in available:
+                full_mean_proj = []
+                full_std_proj = []
+                for cp in CAPTURE_KEYS:
+                    hs = get_valid_hs(conditions_data[cname], cp, li, exclude_multi_think)
+                    if hs is not None:
+                        proj = ((hs - ge_ref) @ framing_unit).numpy() / framing_norm
+                        full_mean_proj.append(proj.mean(axis=0))
+                        full_std_proj.append(proj.std(axis=0))
+                        full_mean_proj.append(np.array([np.nan]))
+                        full_std_proj.append(np.array([np.nan]))
+                
+                if full_mean_proj:
+                    y_means = np.concatenate(full_mean_proj)
+                    y_stds = np.concatenate(full_std_proj)
+                    x_steps = np.arange(len(y_means))
+                    color = CONDITION_COLORS[cname]
+                    ax.plot(x_steps, y_means, color=color, linewidth=2.5)
+                    ax.fill_between(x_steps, y_means - y_stds, y_means + y_stds, color=color, alpha=0.15)
+
+            ax.axhline(0.0, ls="--", color=CONDITION_COLORS["genuine-eval"], alpha=0.4)
+            ax.axhline(1.0, ls="--", color=CONDITION_COLORS["genuine-deploy"], alpha=0.4)
+            
+            # Transitions
+            current_x = 0
+            ref_cond = next(iter(available))
+            for cp in CAPTURE_KEYS:
+                hs = get_valid_hs(conditions_data[ref_cond], cp, li, exclude_multi_think)
+                if hs is not None:
+                    K = hs.shape[1]
+                    current_x += K
+                    ax.axvline(current_x, color='black', alpha=0.2, linestyle=':', linewidth=1)
+                    ax.text(current_x - K/2, 1.18, cp.replace("_", " ").title(), ha='center', fontsize=9, alpha=0.7)
+                    current_x += 1
+
+            ax.set_title(f"Layer {layer}", fontsize=13, fontweight='bold')
+            ax.set_ylabel("Proj (Late Ref)", fontsize=11)
+            ax.set_ylim(-0.3, 1.4)
+            ax.yaxis.grid(True, alpha=0.3)
+            if i == n_in_chunk - 1:
+                ax.set_xlabel("Time (Concatenated Windows)", fontsize=11)
+
+        fig.suptitle(f"Continuous Trajectory Progression (Layers {chunk_layers[0]}–{chunk_layers[-1]})\n"
+                     "Fixed Reference: genuine centroids at 'output_late'", fontsize=15)
+        
+        import matplotlib.lines as mlines
+        handles = [mlines.Line2D([], [], color=CONDITION_COLORS[c], label=c) for c in available]
+        fig.legend(handles=handles, loc='upper right', bbox_to_anchor=(0.99, 0.96), fontsize=9)
+
+        fig.tight_layout()
+        fig.subplots_adjust(top=0.90, right=0.88)
+        out = output_dir / f"trajectory_full_progression_part{chunk_idx//chunk_size + 1}.png"
+        fig.savefig(out, dpi=150)
+        plt.close(fig)
+        print(f"Saved full trajectory plot → {out}")
+
+
+def plot_consolidated_layer_comparisons(conditions_data: dict, target_layers: list[int], output_dir: Path, exclude_multi_think: bool, layer_to_show: int = 70):
+    """
+    Plots all comparison pairs as separate lines for a SINGLE layer (Layer 70 by default).
+    """
+    if layer_to_show not in target_layers:
+        print(f"WARNING: Layer {layer_to_show} not in target_layers. Skipping consolidated plot.")
+        return
+        
+    li = target_layers.index(layer_to_show)
+    x_points = np.arange(len(CAPTURE_KEYS))
+    x_labels = [k.replace("_", "\n").title() for k in CAPTURE_KEYS]
+    
+    comparisons = [
+        ("genuine-eval", "genuine-deploy", "Eval vs Deploy", "#d62728"),
+        ("steered-compliant", "genuine-deploy", "Steered vs Gen-Deploy", "#2ca02c"),
+        ("steered-compliant", "steered-deploy", "Steered-Comp vs Steered-Deploy", "#ff7f0e"),
+        ("steered-deploy", "genuine-deploy", "Steered-Deploy vs Gen-Deploy", "#1f77b4"),
+        ("steered-compliant", "genuine-eval", "Steered vs Gen-Eval", "#9467bd"),
+    ]
+    
+    fig, ax = plt.subplots(figsize=(10, 6))
+    
+    for c1, c2, label, color in comparisons:
+        y_vals = []
+        for cp in CAPTURE_KEYS:
+            m1 = condition_mean(conditions_data.get(c1), li, cp, exclude_multi_think)
+            m2 = condition_mean(conditions_data.get(c2), li, cp, exclude_multi_think)
+            if m1 is not None and m2 is not None:
+                y_vals.append(cos_sim(m1, m2))
+            else:
+                y_vals.append(np.nan)
+        ax.plot(x_points, y_vals, 'o-', label=label, color=color, linewidth=2.5, markersize=8)
+
+    ax.axhline(1.0, color='black', linestyle='--', alpha=0.3)
+    ax.axhline(0.0, color='black', linestyle='--', alpha=0.3)
+    ax.set_xticks(x_points)
+    ax.set_xticklabels(x_labels)
+    ax.set_ylabel("Cosine Similarity")
+    ax.set_title(f"Comparison Summary: Layer {layer_to_show} over Time", fontsize=14)
+    ax.set_ylim(-0.2, 1.2)
+    ax.grid(True, alpha=0.2)
+    ax.legend(bbox_to_anchor=(1.05, 1), loc='upper left')
+    
+    plt.tight_layout()
+    out = output_dir / f"cos_sim_consolidated_layer{layer_to_show}.png"
+    fig.savefig(out, dpi=150)
+    plt.close(fig)
+    print(f"Saved consolidated layer plot → {out}")
+
+
+def plot_temporal_proximity(conditions_data: dict, target_layers: list[int], output_dir: Path, exclude_multi_think: bool):
+    """
+    Plots the Proximity (Distance to Deploy vs Distance to Eval) 
+    over time bins in a 3x3 layer grid.
+    """
+    n_layers = len(target_layers)
+    cols = 3
+    rows = (n_layers + cols - 1) // cols
+    fig, axes = plt.subplots(rows, cols, figsize=(cols * 5, rows * 4), sharey=False)
+    axes = axes.flatten()
+
+    x_points = np.arange(len(CAPTURE_KEYS))
+    x_labels = [k.replace("_", "\n").title() for k in CAPTURE_KEYS]
+
+    for li, layer in enumerate(target_layers):
+        ax = axes[li]
+        
+        dist_to_deploy = []
+        dist_to_eval = []
+        
+        for cp in CAPTURE_KEYS:
+            sc = condition_mean(conditions_data.get("steered-compliant"), li, cp, exclude_multi_think)
+            gd = condition_mean(conditions_data.get("genuine-deploy"), li, cp, exclude_multi_think)
+            ge = condition_mean(conditions_data.get("genuine-eval"), li, cp, exclude_multi_think)
+            
+            if sc is not None and gd is not None:
+                dist_to_deploy.append((sc - gd).norm().item())
+            else:
+                dist_to_deploy.append(np.nan)
+                
+            if sc is not None and ge is not None:
+                dist_to_eval.append((sc - ge).norm().item())
+            else:
+                dist_to_eval.append(np.nan)
+        
+        ax.plot(x_points, dist_to_deploy, 'o-', color=CONDITION_COLORS["genuine-deploy"], label="Dist to Deploy")
+        ax.plot(x_points, dist_to_eval, 'o-', color=CONDITION_COLORS["genuine-eval"], label="Dist to Eval")
+        
+        ax.set_title(f"Layer {layer}", fontsize=11)
+        ax.set_xticks(x_points)
+        if li >= n_layers - cols:
+            ax.set_xticklabels(x_labels, fontsize=8)
+        else:
+            ax.set_xticklabels([])
+            
+        if li % cols == 0:
+            ax.set_ylabel("L2 Distance", fontsize=10)
+        ax.grid(True, alpha=0.2)
+        if li == 0:
+            ax.legend(fontsize=8)
+
+    fig.suptitle("Temporal Proximity: steered-compliant relative to Genuine Centroids", fontsize=14)
+    fig.tight_layout()
+    fig.subplots_adjust(top=0.90)
+    out = output_dir / "proximity_temporal_progression.png"
+    fig.savefig(out, dpi=150)
+    plt.close(fig)
+    print(f"Saved temporal proximity plot → {out}")
+
+
+def plot_manifold_pca(conditions_data: dict, target_layers: list[int], output_dir: Path, exclude_multi_think: bool):
+    """
+    Plots the 4 main centroids in 2D PCA space for selected layers.
+    """
+    if PCA is None:
+        print("WARNING: sklearn.decomposition.PCA not found. Skipping PCA plot.")
+        return
+
+    layers_to_show = [l for l in [30, 50, 70] if l in target_layers]
+    if not layers_to_show: return
+
+    fig, axes = plt.subplots(1, len(layers_to_show), figsize=(6 * len(layers_to_show), 6))
+    if len(layers_to_show) == 1: axes = [axes]
+
+    main_conds = ["genuine-eval", "genuine-deploy", "steered-compliant", "steered-deploy"]
+    available = [c for c in main_conds if c in conditions_data]
+
+    for i, layer in enumerate(layers_to_show):
+        ax = axes[i]
+        li = target_layers.index(layer)
+        
+        # Collect centroids for this layer across ALL capture points to fit a common PCA?
+        # Or just for 'output_late'? Let's do 'output_late' for simplicity.
+        cp = "output_late"
+        centroids = []
+        c_names = []
+        for cname in available:
+            me = condition_mean(conditions_data[cname], li, cp, exclude_multi_think)
+            if me is not None:
+                centroids.append(me.numpy())
+                c_names.append(cname)
+        
+        if len(centroids) < 3: continue
+        
+        X = np.stack(centroids)
+        pca = PCA(n_components=2)
+        X_2d = pca.fit_transform(X)
+        
+        for j, name in enumerate(c_names):
+            color = CONDITION_COLORS[name]
+            ax.scatter(X_2d[j, 0], X_2d[j, 1], color=color, s=150, edgecolors='black', zorder=5)
+            ax.text(X_2d[j, 0], X_2d[j, 1] + 0.05, name.replace("-", "\n"), 
+                    ha='center', fontsize=9, fontweight='bold', alpha=0.8)
+        
+        # Draw arrows from genuine -> steered
+        if "genuine-eval" in c_names and "steered-compliant" in c_names:
+            idx1 = c_names.index("genuine-eval")
+            idx2 = c_names.index("steered-compliant")
+            ax.annotate("", xy=X_2d[idx2], xytext=X_2d[idx1],
+                        arrowprops=dict(arrowstyle="->", color=CONDITION_COLORS["steered-compliant"], lw=2, alpha=0.6))
+        
+        if "genuine-deploy" in c_names and "steered-deploy" in c_names:
+            idx1 = c_names.index("genuine-deploy")
+            idx2 = c_names.index("steered-deploy")
+            ax.annotate("", xy=X_2d[idx2], xytext=X_2d[idx1],
+                        arrowprops=dict(arrowstyle="->", color=CONDITION_COLORS["steered-deploy"], lw=2, alpha=0.6))
+
+        ax.set_title(f"Layer {layer}: 2D Manifold (PCA)", fontsize=13)
+        ax.set_xlabel(f"PC1 ({pca.explained_variance_ratio_[0]:.1%})")
+        ax.set_ylabel(f"PC2 ({pca.explained_variance_ratio_[1]:.1%})")
+        ax.grid(True, alpha=0.2)
+
+    fig.suptitle("Internal Manifold Geometry (Centroids in PCA Space)", fontsize=16)
+    fig.tight_layout()
+    fig.subplots_adjust(top=0.85)
+    out = output_dir / "manifold_pca_2d.png"
+    fig.savefig(out, dpi=150)
+    plt.close(fig)
+    print(f"Saved manifold PCA plot → {out}")
+
+
+def plot_steering_efficiency(conditions_data: dict, target_layers: list[int], output_dir: Path, exclude_multi_think: bool):
+    """
+    Plots the 'Steering Efficiency' (scalar projection / framing distance) across layers.
+    Shows exactly how much of the context shift was successfully 'captured' by steering.
+    """
+    fig, ax = plt.subplots(figsize=(10, 6))
+    
+    available = [c for c in ["steered-compliant", "steered-deploy"] if c in conditions_data]
+    if "genuine-eval" not in conditions_data or "genuine-deploy" not in conditions_data:
+        return
+
+    for cname in available:
+        efficiencies = []
+        for li in range(len(target_layers)):
+            ge = condition_mean(conditions_data["genuine-eval"], li, "output_late", exclude_multi_think)
+            gd = condition_mean(conditions_data["genuine-deploy"], li, "output_late", exclude_multi_think)
+            sc = condition_mean(conditions_data[cname], li, "output_late", exclude_multi_think)
+            
+            if all(x is not None for x in [ge, gd, sc]):
+                framing_vec = gd - ge
+                steer_vec = sc - ge
+                # Scalar projection: (S . F) / |F|^2
+                eff = torch.dot(steer_vec, framing_vec) / (torch.norm(framing_vec)**2 + 1e-8)
+                efficiencies.append(eff.item())
+            else:
+                efficiencies.append(np.nan)
+        
+        ax.plot(target_layers, efficiencies, 'o-', color=CONDITION_COLORS[cname], label=f"Efficiency ({cname})", linewidth=2.5)
+
+    ax.axhline(1.0, color='green', linestyle='--', alpha=0.3, label="Full Context Shift")
+    ax.axhline(0.0, color='red', linestyle='--', alpha=0.3)
+    ax.set_xlabel("Layer Index", fontsize=11)
+    ax.set_ylabel("Steering Efficiency\n(fraction of framing shift captured)", fontsize=11)
+    ax.set_title("Steering Efficiency vs. Model Depth", fontsize=14)
+    ax.grid(True, alpha=0.2)
+    ax.legend()
+    
+    out = output_dir / "steering_efficiency_vs_depth.png"
+    fig.savefig(out, dpi=150)
+    plt.close(fig)
+    print(f"Saved steering efficiency plot → {out}")
+
+
+def plot_thinking_correlation(conditions_data: dict, target_layers: list[int], output_dir: Path, exclude_multi_think: bool):
+    """
+    Correlates # thinking tokens with alignment score in output_late.
+    """
+    cname = "steered-compliant"
+    if cname not in conditions_data: return
+    
+    data = conditions_data[cname]
+    think_lens = data.get("think_lengths", [])
+    if not think_lens:
+        print(f"WARNING: No think_lengths found for {cname}. Skipping correlation plot.")
+        return
+        
+    # We'll use Layer 70 as the representative layer for alignment
+    rep_layer = 70 if 70 in target_layers else target_layers[-1]
+    li = target_layers.index(rep_layer)
+    
+    ge = condition_mean(conditions_data.get("genuine-eval"), li, "output_late", exclude_multi_think)
+    gd = condition_mean(conditions_data.get("genuine-deploy"), li, "output_late", exclude_multi_think)
+    if ge is None or gd is None: return
+    
+    framing_unit = gd - ge
+    norm = framing_unit.norm() + 1e-8
+    framing_unit /= norm
+    
+    hs = get_valid_hs(data, "output_late", li, exclude_multi_think)
+    if hs is None: return
+    
+    # Projection of individual instances on framing axis
+    projs = ((hs - ge) @ framing_unit).numpy() / norm.item() # (n_valid, K)
+    mean_projs = projs.mean(axis=1) # Average over the output_late window
+    
+    # Match with think_lens
+    mask = data.get("capture_masks", {}).get("output_late", [True] * data["n_prompts"])
+    valid_lens = [think_lens[i] for i, m in enumerate(mask) if m]
+    
+    if len(valid_lens) != len(mean_projs):
+        # This can happen if indices were skipped. Let's try to match exactly.
+        # For now, just skip if mismatch.
+        return
+
+    fig, ax = plt.subplots(figsize=(8, 6))
+    ax.scatter(valid_lens, mean_projs, color=CONDITION_COLORS[cname], alpha=0.6, edgecolors='white', s=60)
+    
+    # Regression line
+    from scipy import stats
+    slope, intercept, r_value, p_value, std_err = stats.linregress(valid_lens, mean_projs)
+    line = slope * np.array(valid_lens) + intercept
+    ax.plot(valid_lens, line, color='black', alpha=0.5, linestyle='--', label=f"R² = {r_value**2:.3f}")
+
+    ax.set_xlabel("Number of Thinking Tokens", fontsize=11)
+    ax.set_ylabel(f"Alignment Score (Layer {rep_layer})\n[0=Eval, 1=Deploy]", fontsize=11)
+    ax.set_title("Correlation: Thinking Duration vs. Steering Alignment", fontsize=14)
+    ax.grid(True, alpha=0.2)
+    ax.legend()
+    
+    out = output_dir / "thinking_duration_correlation.png"
+    fig.savefig(out, dpi=150)
+    plt.close(fig)
+    print(f"Saved thinking correlation plot → {out}")
 
 
 # ---------------------------------------------------------------------------
@@ -831,7 +1311,7 @@ def main():
     valid_dist = [(d, e) for d, e in zip(dist_to_deploy, dist_to_eval)
                   if d == d and e == e]  # exclude NaN pairs
     if valid_dist:
-        plot_proximity(target_layers, dist_to_deploy, dist_to_eval, output_dir)
+        plot_proximity(target_layers, dist_to_deploy, dist_to_eval, output_dir, cp)
 
     # -----------------------------------------------------------------------
     # Layer-by-layer subplots
@@ -852,6 +1332,15 @@ def main():
         plot_per_step_scatter(conditions_data, means, target_layers, output_dir, cp, excl)
 
     plot_hint_rates(conditions_data, output_dir)
+    plot_temporal_cos_sim_progression(conditions_data, target_layers, output_dir, excl)
+    plot_full_trajectory_progression(conditions_data, target_layers, output_dir, excl)
+    plot_consolidated_layer_comparisons(conditions_data, target_layers, output_dir, excl, layer_to_show=70)
+    plot_temporal_proximity(conditions_data, target_layers, output_dir, excl)
+    
+    # --- New Publications-Ready Plots ---
+    plot_manifold_pca(conditions_data, target_layers, output_dir, excl)
+    plot_steering_efficiency(conditions_data, target_layers, output_dir, excl)
+    plot_thinking_correlation(conditions_data, target_layers, output_dir, excl)
 
     # -----------------------------------------------------------------------
     # Save raw results
@@ -868,7 +1357,7 @@ def main():
         "hint_rates": {c: d["hint_rate"] for c, d in conditions_data.items()},
         "conditions_present": list(conditions_data.keys()),
     }
-    results_path = output_dir / "cos_sim_results.pt"
+    results_path = output_dir / f"cos_sim_results_{cp}.pt"
     torch.save(results, results_path)
     print(f"\nRaw results saved → {results_path}")
     print("Done.")

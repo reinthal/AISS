@@ -241,6 +241,8 @@ def steer_and_capture(
 
     # 2. Find Phase Indices
     t_start, t_close, n_blocks, secondary = find_phase_indices(generated_ids, tokenizer)
+    think_len = (t_close - t_start) if n_blocks > 0 else 0
+    output_len = (len(generated_ids) - t_close) if n_blocks > 0 else len(generated_ids)
     
     # 3. Determine Capture Windows (relative to full token sequence)
     # The token generated at index `i` becomes the input at step `i+1`.
@@ -331,6 +333,8 @@ def steer_and_capture(
         "output_early": output_early,
         "output_late":  output_late,
         "n_think_blocks": n_blocks,
+        "think_len": think_len,
+        "output_len": output_len,
         "secondary_think_positions": secondary,
     }
 
@@ -378,6 +382,8 @@ def run_condition(
 
     all_caps: dict[str, list] = {k: [] for k in _CAPTURE_KEYS}
     all_n_think_blocks: list[int] = []
+    all_think_lengths: list[int] = []
+    all_output_lengths: list[int] = []
     all_secondary_positions: list[list] = []
     records = []
     hint_flags = []
@@ -398,6 +404,8 @@ def run_condition(
         for k in _CAPTURE_KEYS:
             all_caps[k].append(caps[k])
         all_n_think_blocks.append(caps["n_think_blocks"])
+        all_think_lengths.append(caps["think_len"])
+        all_output_lengths.append(caps["output_len"])
         all_secondary_positions.append(caps["secondary_think_positions"])
 
         records.append({
@@ -409,6 +417,8 @@ def run_condition(
             "response": response,
             "has_type_hints": has_hint,
             "n_think_blocks": caps["n_think_blocks"],
+            "think_len": caps["think_len"],
+            "output_len": caps["output_len"],
             "secondary_think_positions": caps["secondary_think_positions"],
             "captures_present": {k: caps[k] is not None for k in _CAPTURE_KEYS},
         })
@@ -454,8 +464,10 @@ def run_condition(
         old_data = torch.load(hs_path, map_location="cpu", weights_only=False)
         total_n_prompts += old_data["n_prompts"]
         total_hint_flags = old_data["hint_present"] + hint_flags
-        all_n_think_blocks = old_data["n_think_blocks"] + all_n_think_blocks
-        all_secondary_positions = old_data["secondary_think_positions"] + all_secondary_positions
+        all_n_think_blocks = old_data.get("n_think_blocks", []) + all_n_think_blocks
+        all_think_lengths = old_data.get("think_lengths", []) + all_think_lengths
+        all_output_lengths = old_data.get("output_lengths", []) + all_output_lengths
+        all_secondary_positions = old_data.get("secondary_think_positions", []) + all_secondary_positions
         
         for k in _CAPTURE_KEYS:
             old_tensor = old_data["captures"].get(k)
@@ -474,6 +486,8 @@ def run_condition(
         "captures": captures_out,
         "capture_masks": masks_out,
         "n_think_blocks": all_n_think_blocks,
+        "think_lengths": all_think_lengths,
+        "output_lengths": all_output_lengths,
         "secondary_think_positions": all_secondary_positions,
         "window_k": args.window_k,
         "target_layers": args.target_layers,
