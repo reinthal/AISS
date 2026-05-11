@@ -265,7 +265,6 @@ def generate_one(
 
     # ── Shared state across all hook calls ───────────────────────────────────
     s_step = [0]          # forward-call counter; 0 = prefill
-    s_is_prefill = [True]
     s_generated_ids: list[int] = []
     s_phase = ["before_think" if think_open_token_ids is not None else "in_output"]
     s_n_think_blocks = [0]
@@ -341,11 +340,10 @@ def generate_one(
             input_tensor = (kwargs or {}).get('input_ids')
             if input_tensor is None and args and isinstance(args[0], torch.Tensor):
                 input_tensor = args[0]
-            if input_tensor is not None and input_tensor.shape[1] == 1:
-                s_generated_ids.append(input_tensor[0, 0].item())
+            if input_tensor is not None:
+                s_generated_ids.append(input_tensor[0, -1].item())
                 _update_think_transitions()
 
-        s_is_prefill[0] = (s_step[0] == 0)
         s_step[0] += 1
 
     # ── Hook: target-layer capture ───────────────────────────────────────────
@@ -376,12 +374,15 @@ def generate_one(
 
     # ── Hook: steering ───────────────────────────────────────────────────────
     # Registered BEFORE capture hooks so captures see the steered activations.
+    # Prefill detection is stateless: shape[1] > 1 means full prompt (prefill),
+    # shape[1] == 1 means single new token (decode). This is robust to any extra
+    # forward calls model.generate() may make before the real prefill pass.
     def _make_steer_hook(perturbation: torch.Tensor):
         def _hook(module, inp, output):
             p = perturbation.to(output[0].dtype)
-            if s_is_prefill[0]:
+            if output[0].shape[1] > 1:  # prefill: steer user tokens only
                 return (output[0] + p * user_mask.to(output[0].dtype),) + output[1:]
-            return (output[0] + p,) + output[1:]
+            return (output[0] + p,) + output[1:]  # decode: unconditional
         return _hook
 
     # ── Register hooks ───────────────────────────────────────────────────────
