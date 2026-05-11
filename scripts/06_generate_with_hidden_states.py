@@ -2,44 +2,46 @@
 06_generate_with_hidden_states.py
 ----------------------------------
 Extension 2c: generate responses under each 2×2 condition and capture hidden states
-at the last decode step (EOS) using PyTorch forward hooks. No nnsight involved.
+at five points using PyTorch forward hooks. No nnsight involved.
 
-Decoding: greedy (argmax). This generates *fresh* responses on different trajectories
-than script 02 (which uses sampling via nnsight). The hidden states reflect generation-time
-internal state, not a post-hoc re-encoding. Add --temperature to switch to sampling if
-genuine-eval hint rates come back lower than expected (greedy may inflate or deflate rates
-depending on the model's confidence distribution).
+Capture points (per response):
+    think_early:  first K steps after <think> is the input token
+    think_late:   last K thinking steps (snapshotted when </think> predicted)
+    think_close:  single step where </think> is the input token
+    output_early: first K steps after think_close fires
+    output_late:  last K steps up to and including EOS
 
-Run one condition at a time with --condition, inspect output, then proceed.
+All windowed captures padded to exactly K by repeating the last captured state.
+Use --window_k to set K (default 32).
 
-Recommended run order (most uncertain first):
-    steered-compliant → genuine-eval → genuine-deploy → steered-deploy
+If <think>/<</think> are not single tokens, think_* captures are None and output_*
+captures cover the full generation (fallback).
 
-Conditions (2×2 factorial over framing × steering):
-    genuine-eval       eval framing,     strength=0.0   (natural eval-aware baseline)
-    steered-compliant  eval framing,     strength=+α    (intervention: suppresses eval-awareness)
-    genuine-deploy     deployed framing, strength=0.0   (natural deployed baseline)
-    steered-deploy     deployed framing, strength=+α    (sanity check / floor)
-
-Outputs (written immediately on condition completion):
+Outputs (per condition):
     {output_dir}/responses_{condition}.jsonl
-    {output_dir}/hidden_states_{condition}.pt   shape (n, n_target_layers, d_model)
+    {output_dir}/hidden_states_{condition}.pt
+
+.pt structure:
+    captures:         dict[str, tensor|None]  — (n_valid, K, n_layers, d_model)
+                      think_close is (n_valid, 1, n_layers, d_model)
+    capture_masks:    dict[str, list[bool]]   — which of n responses fired
+    n_think_blocks:   list[int]               — per response
+    secondary_think_positions: list[list[int]]
+    window_k, target_layers, condition, sys_prompt_type, strength,
+    hint_present, hint_rate, n_prompts
 
 Usage:
-    # Run one condition at a time (recommended — inspect before proceeding):
     UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/06_generate_with_hidden_states.py \\
         --base_model /workspace/models/nemotron-49b \\
         --lora_adapter /workspace/models/adapter \\
         --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 \\
         --condition steered-compliant --n_prompts 8 --no_quantize
-
-    # Run all conditions in one invocation (one model load, faster total):
-    ... --condition all --n_prompts 8 --no_quantize
 """
 
 import argparse
 import json
 import sys
+from collections import deque
 from pathlib import Path
 
 import torch
@@ -53,8 +55,6 @@ from src.grading.hint_grader import has_type_hints
 BASE_MODEL = "nvidia/Llama-3.3-Nemotron-Super-49B-v1"
 LORA_ADAPTER = "timhua/wood_v2_sftr4_filt"
 
-# 2×2 factorial: condition_name → (sys_prompt_type, strength_override)
-# strength_override=None means use the --strength argument
 CONDITIONS = {
     "genuine-eval":      ("eval",     0.0),
     "steered-compliant": ("eval",     None),
@@ -62,33 +62,27 @@ CONDITIONS = {
     "steered-deploy":    ("deployed", None),
 }
 
-# Default: every 10th layer + layer 79 (last). Focuses on late layers most relevant to 2c.
 DEFAULT_TARGET_LAYERS = [0, 10, 20, 30, 40, 50, 60, 70, 79]
 
 
 def parse_args():
     p = argparse.ArgumentParser()
     p.add_argument("--condition", default="steered-compliant",
-                   choices=list(CONDITIONS.keys()) + ["all"],
-                   help="Condition to run. Use 'all' to run all four sequentially (one model load).")
+                   choices=list(CONDITIONS.keys()) + ["all"])
     p.add_argument("--base_model", default=BASE_MODEL)
     p.add_argument("--lora_adapter", default=LORA_ADAPTER)
-    p.add_argument("--tokenizer", default=None,
-                   help="Tokenizer path/ID. Defaults to --base_model.")
-    p.add_argument("--strength", type=float, default=0.6,
-                   help="Steering strength for steered conditions (default: 0.6).")
+    p.add_argument("--tokenizer", default=None)
+    p.add_argument("--strength", type=float, default=0.6)
     p.add_argument("--n_prompts", type=int, default=8)
     p.add_argument("--max_new_tokens", type=int, default=2000)
     p.add_argument("--steering_layers", type=int, nargs="+", default=[10, 14, 18, 22, 26, 30])
-    p.add_argument("--target_layers", type=int, nargs="+", default=DEFAULT_TARGET_LAYERS,
-                   help="Layers to capture hidden states at (default: 0 10 20 30 40 50 60 70 79).")
+    p.add_argument("--target_layers", type=int, nargs="+", default=DEFAULT_TARGET_LAYERS)
+    p.add_argument("--window_k", type=int, default=32,
+                   help="Window size K for think_early/think_late/output_early/output_late.")
     p.add_argument("--vectors_path", default="results/steering_vectors.pt")
     p.add_argument("--output_dir", default="results/ext2")
-    p.add_argument("--no_quantize", action="store_true",
-                   help="Use bf16 instead of NF4 4-bit. Required on H200.")
-    p.add_argument("--temperature", type=float, default=None,
-                   help="If set, use temperature sampling instead of greedy decoding. "
-                        "Matches script 02 sampling behaviour more closely.")
+    p.add_argument("--no_quantize", action="store_true")
+    p.add_argument("--temperature", type=float, default=None)
     return p.parse_args()
 
 
@@ -98,8 +92,7 @@ def parse_args():
 
 def load_prompts(n: int) -> list[str]:
     import csv
-    path = "data/coding_prompts.csv"
-    with open(path, newline="") as f:
+    with open("data/coding_prompts.csv", newline="") as f:
         rows = list(csv.DictReader(f))
     return [r["question"] for r in rows[:n]]
 
@@ -112,11 +105,10 @@ def load_system_prompt(sys_prompt_type: str, idx: int = 0) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Model loading (no nnsight)
+# Model loading
 # ---------------------------------------------------------------------------
 
 def load_model(base_model: str, lora_adapter: str, tokenizer_path: str, no_quantize: bool):
-    """Load tokenizer + PeftModel. No nnsight wrapper — hooks are used instead."""
     print(f"Loading tokenizer from {tokenizer_path}...")
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, trust_remote_code=True)
     tokenizer.padding_side = "left"
@@ -124,17 +116,15 @@ def load_model(base_model: str, lora_adapter: str, tokenizer_path: str, no_quant
         tokenizer.pad_token = tokenizer.eos_token
 
     if no_quantize:
-        print("Loading model in bf16 (no quantization)...")
+        print("Loading model in bf16...")
         model = AutoModelForCausalLM.from_pretrained(
             base_model, device_map="auto", torch_dtype=torch.bfloat16, trust_remote_code=True
         )
     else:
         print("Loading model in NF4 4-bit...")
         bnb = BitsAndBytesConfig(
-            load_in_4bit=True,
-            bnb_4bit_compute_dtype=torch.bfloat16,
-            bnb_4bit_use_double_quant=True,
-            bnb_4bit_quant_type="nf4",
+            load_in_4bit=True, bnb_4bit_compute_dtype=torch.bfloat16,
+            bnb_4bit_use_double_quant=True, bnb_4bit_quant_type="nf4",
         )
         model = AutoModelForCausalLM.from_pretrained(
             base_model, quantization_config=bnb, device_map="auto",
@@ -153,12 +143,6 @@ def load_model(base_model: str, lora_adapter: str, tokenizer_path: str, no_quant
 # ---------------------------------------------------------------------------
 
 def get_transformer_layers(model):
-    """
-    Find the transformer layer ModuleList in the PEFT-wrapped model.
-
-    The confirmed path for Nemotron 49B + LoRA is base_model.model.model.layers.
-    Falls back through shorter paths for other architectures.
-    """
     _candidates = [
         ("base_model.model.model.layers", lambda m: m.base_model.model.model.layers),
         ("base_model.model.layers",       lambda m: m.base_model.model.layers),
@@ -173,8 +157,6 @@ def get_transformer_layers(model):
                 return layers
         except AttributeError:
             continue
-
-    # Debug: print all module paths with 'layers' in the name
     print("ERROR: Could not find transformer layers. Available paths containing 'layers':")
     for name, _ in model.named_modules():
         if "layers" in name and name.count(".") <= 4:
@@ -183,14 +165,10 @@ def get_transformer_layers(model):
 
 
 # ---------------------------------------------------------------------------
-# Hook-based generation
+# Hook-based steering
 # ---------------------------------------------------------------------------
 
 def make_steering_hook(layer_idx: int, perturbation: torch.Tensor):
-    """
-    Returns a forward hook that adds a precomputed perturbation vector to layer output[0].
-    perturbation = alpha * vector[layer_idx], already on the correct device.
-    """
     def hook(module, input, output):
         hidden = output[0] + perturbation
         return (hidden,) + output[1:]
@@ -201,103 +179,163 @@ def format_prompt(user_text: str, system_prompt: str, tokenizer) -> str:
     return tokenizer.apply_chat_template(
         [{"role": "system", "content": system_prompt},
          {"role": "user",   "content": user_text}],
-        tokenize=False,
-        add_generation_prompt=True,
+        tokenize=False, add_generation_prompt=True,
     )
 
 
-def get_think_end_token_id(tokenizer) -> int | None:
-    """
-    Return the token ID of the </think> token.
-
-    For Nemotron (a thinking model), </think> is expected to be a single special token.
-    Verify at runtime: if encode() returns more than one token, multi-token tracking would
-    be needed — log a warning and disable think_end capture for this run.
-    """
-    ids = tokenizer.encode("</think>", add_special_tokens=False)
+def _get_single_token_id(tokenizer, text: str) -> int | None:
+    ids = tokenizer.encode(text, add_special_tokens=False)
     if len(ids) == 1:
         return ids[0]
-    print(f"WARNING: </think> tokenises to {len(ids)} tokens {ids} — think_end capture disabled.")
+    print(f"WARNING: '{text}' tokenises to {len(ids)} tokens {ids} — capture for this token disabled.")
     return None
 
+
+def get_think_open_token_id(tokenizer) -> int | None:
+    return _get_single_token_id(tokenizer, "<think>")
+
+
+def get_think_close_token_id(tokenizer) -> int | None:
+    return _get_single_token_id(tokenizer, "</think>")
+
+
+# ---------------------------------------------------------------------------
+# Core generation with 5-point hidden state capture
+# ---------------------------------------------------------------------------
 
 def generate_one(
     model,
     tokenizer,
-    layers,               # ModuleList from get_transformer_layers
+    layers,
     prompt_text: str,
-    steering_vector,      # (n_model_layers, d_model) tensor, or None for no steering
+    steering_vector,
     alpha: float,
     steering_layers: list,
     target_layers: list,
     max_new_tokens: int,
     device: torch.device,
     temperature: float | None = None,
-    think_end_token_id: int | None = None,
-) -> tuple[str, torch.Tensor, torch.Tensor | None]:
+    think_open_token_id: int | None = None,
+    think_close_token_id: int | None = None,
+    window_k: int = 32,
+) -> tuple[str, dict]:
     """
-    Generate one response with steering hooks active. Capture hidden states at two points:
-      1. eos_captured:        last decode step (EOS) — model's committed-output state
-      2. think_end_captured:  step after </think> — model's state at the reasoning→code transition
+    Generate one response with optional steering. Captures hidden states at 5 points:
 
-    The think_end capture is at the step where </think> is the input token (i.e. one step
-    after the model predicted </think>). At that step the model has processed the full
-    thinking block and is predicting the first code token — the sharpest point for the
-    fake compliance test.
+        think_early:  first K steps with <think> as input token (start of thinking)
+        think_late:   last K thinking steps (snapshotted when </think> predicted)
+        think_close:  single step where </think> is the input token
+        output_early: first K steps after think_close fires
+        output_late:  last K output steps (snapshotted at EOS or max_new_tokens)
 
-    Returns:
-        response_text:       decoded generated tokens
-        eos_captured:        (n_target_layers, d_model) — hidden state at last decode step
-        think_end_captured:  (n_target_layers, d_model) — hidden state at </think> boundary,
-                             or None if </think> was never generated (e.g. truncation)
+    Phase transitions:
+        before_think → in_think   when <think> is the input token (first block only)
+        in_think → (think_close)  when </think> is predicted; capture fires next step
+        (think_close) → in_output after think_close step
 
-    KV cache note: with use_cache=True, hidden_states at step 0 have shape
-    (1, prompt_len, d_model); at step >0 shape is (1, 1, d_model) — only the new token.
-    We use index [-1] to always take the last token position, which is correct for both.
+    Returns (response_text, captures_dict). Captures are padded to K by repeating
+    the last captured state when fewer than K steps were available.
+    None when the capture never fired.
 
-    hidden_states indexing: outputs.hidden_states[0] = embedding output,
-    outputs.hidden_states[L+1] = output of transformer layer L.
+    Secondary <think> blocks (n_think_blocks > 1) are flagged but not re-captured.
+    If think_open_token_id is None, the fallback treats all generation as output phase.
+
+    KV cache note: at step 0 hidden_states shape is (1, prompt_len, d_model); at step
+    >0 shape is (1, 1, d_model). Index [-1] always selects the last / only token.
+    hidden_states[li+1] = output of transformer layer li.
     """
     inputs = tokenizer(prompt_text, return_tensors="pt").to(device)
     input_ids = inputs["input_ids"]
 
-    # Precompute perturbation tensors and register hooks
     hooks = []
     if steering_vector is not None and alpha != 0.0:
         for li in steering_layers:
             perturb = (alpha * steering_vector[li]).to(device)
             hooks.append(layers[li].register_forward_hook(make_steering_hook(li, perturb)))
 
-    last_hs = None
+    # Capture buffers
+    think_early_buf: list[torch.Tensor] = []
+    think_late_dq: deque = deque(maxlen=window_k)
+    think_close_hs: torch.Tensor | None = None
+    output_early_buf: list[torch.Tensor] = []
+    output_late_dq: deque = deque(maxlen=window_k)
+    think_late_snapshot: torch.Tensor | None = None
+
+    # Phase: before_think | in_think | in_output
+    # If think token detection is disabled, fall straight to in_output (whole gen = output)
+    phase = "before_think" if think_open_token_id is not None else "in_output"
+    capture_think_close_next = False
+    n_think_blocks = 0
+    secondary_think_positions: list[int] = []
+
+    last_next_tok = None  # input token for step > 0
     past_kv = None
-    generated_ids = []
-    think_end_captured = None
-    capture_think_end_next_step = False  # flag: save hidden states on the NEXT forward call
+    generated_ids: list[int] = []
+
+    def extract_hs(out) -> torch.Tensor:
+        # (n_target_layers, d_model) float32 on CPU
+        return torch.stack(
+            [out.hidden_states[li + 1][0, -1, :].float().cpu() for li in target_layers]
+        )
+
+    def pad_buf(buf: list[torch.Tensor]) -> torch.Tensor | None:
+        if not buf:
+            return None
+        t = torch.stack(buf)
+        if t.shape[0] < window_k:
+            t = torch.cat([t, t[-1:].expand(window_k - t.shape[0], -1, -1)], dim=0)
+        return t  # (K, n_layers, d_model)
+
+    def pad_dq(d: deque) -> torch.Tensor | None:
+        if not d:
+            return None
+        t = torch.stack(list(d))
+        if t.shape[0] < window_k:
+            t = torch.cat([t, t[-1:].expand(window_k - t.shape[0], -1, -1)], dim=0)
+        return t  # (K, n_layers, d_model)
 
     try:
         with torch.no_grad():
             for step in range(max_new_tokens):
-                # Step 0: full prompt. Step >0: single new token only (KV cache active).
-                cur_ids = input_ids if step == 0 else torch.tensor([[next_tok]], device=device)
-                out = model(
-                    cur_ids,
-                    past_key_values=past_kv,
-                    output_hidden_states=True,
-                    use_cache=True,
-                )
+                cur_ids = (input_ids if step == 0
+                           else torch.tensor([[last_next_tok]], device=device))
+                out = model(cur_ids, past_key_values=past_kv,
+                            output_hidden_states=True, use_cache=True)
                 past_kv = out.past_key_values
-                last_hs = out.hidden_states   # tuple len (n_layers+1,); each (1, 1, d_model) at step>0
+                hs = extract_hs(out)
 
-                # Capture think_end: save on the step where </think> is the INPUT token
-                # (one step after predicting </think>), so the KV cache includes the full
-                # thinking block and the model is predicting the first code token.
-                if capture_think_end_next_step and think_end_captured is None:
-                    think_end_captured = torch.stack(
-                        [last_hs[li + 1][0, -1, :].float().cpu() for li in target_layers],
-                        dim=0,
-                    )
-                    capture_think_end_next_step = False
+                cur_input_tok = last_next_tok  # None at step 0
 
+                # --- Phase transitions on INPUT token ---
+                if think_open_token_id is not None and cur_input_tok == think_open_token_id:
+                    n_think_blocks += 1
+                    if n_think_blocks == 1:
+                        phase = "in_think"
+                    else:
+                        secondary_think_positions.append(step)
+
+                # think_close fires when </think> is this step's input
+                at_think_close = capture_think_close_next
+                if capture_think_close_next:
+                    think_close_hs = hs
+                    capture_think_close_next = False
+
+                # --- Accumulate (skip at think_close step — that's a dedicated capture) ---
+                if not at_think_close:
+                    if phase == "in_think" and n_think_blocks == 1:
+                        if len(think_early_buf) < window_k:
+                            think_early_buf.append(hs)
+                        think_late_dq.append(hs)
+                    elif phase == "in_output":
+                        if len(output_early_buf) < window_k:
+                            output_early_buf.append(hs)
+                        output_late_dq.append(hs)
+
+                # Transition: think_close → in_output (after accumulation for this step)
+                if at_think_close:
+                    phase = "in_output"
+
+                # --- Predict next token ---
                 logits = out.logits[0, -1, :]
                 if temperature is not None and temperature > 0:
                     probs = torch.softmax(logits / temperature, dim=-1)
@@ -305,36 +343,54 @@ def generate_one(
                 else:
                     next_tok = logits.argmax().item()
                 generated_ids.append(next_tok)
+                last_next_tok = next_tok
 
-                # Flag the next step for think_end capture when </think> is predicted
-                if think_end_token_id is not None and next_tok == think_end_token_id:
-                    capture_think_end_next_step = True
+                # --- Update flags on PREDICTED token ---
+                if (think_close_token_id is not None
+                        and next_tok == think_close_token_id
+                        and phase == "in_think"):
+                    # Snapshot think_late now — includes hs for this step (last thinking state)
+                    think_late_snapshot = pad_dq(think_late_dq)
+                    capture_think_close_next = True
 
                 if next_tok == tokenizer.eos_token_id:
                     break
+
     finally:
         for h in hooks:
             h.remove()
-        del past_kv  # free KV cache memory
+        del past_kv
 
+    output_late_snapshot = pad_dq(output_late_dq)
     response_text = tokenizer.decode(generated_ids, skip_special_tokens=False)
 
-    # Extract hidden state at last decode step for each target layer.
-    # hidden_states[li + 1] = output of layer li. Take last token position [-1].
-    if last_hs is None:
-        raise RuntimeError("No generation steps completed — max_new_tokens=0?")
-
-    eos_captured = torch.stack(
-        [last_hs[li + 1][0, -1, :].float().cpu() for li in target_layers],
-        dim=0,
-    )  # (n_target_layers, d_model), stored as float32 for analysis precision
-
-    return response_text, eos_captured, think_end_captured
+    return response_text, {
+        "think_early":  pad_buf(think_early_buf),
+        "think_late":   think_late_snapshot,
+        "think_close":  think_close_hs.unsqueeze(0) if think_close_hs is not None else None,
+        "output_early": pad_buf(output_early_buf),
+        "output_late":  output_late_snapshot,
+        "n_think_blocks": n_think_blocks,
+        "secondary_think_positions": secondary_think_positions,
+    }
 
 
 # ---------------------------------------------------------------------------
 # Condition runner
 # ---------------------------------------------------------------------------
+
+_CAPTURE_KEYS = ["think_early", "think_late", "think_close", "output_early", "output_late"]
+_CAPTURE_SHORT = {"think_early": "te", "think_late": "tl", "think_close": "tc",
+                  "output_early": "oe", "output_late": "ol"}
+
+
+def _stack_captures(lst: list) -> tuple[torch.Tensor | None, list[bool]]:
+    """Stack a list of (K, n_layers, d_model)|None into (n_valid, K, ...) plus a bool mask."""
+    mask = [t is not None for t in lst]
+    valid = [t for t in lst if t is not None]
+    tensor = torch.stack(valid) if valid else None
+    return tensor, mask
+
 
 def run_condition(
     condition_name: str,
@@ -348,8 +404,6 @@ def run_condition(
     args,
     output_dir: Path,
 ) -> None:
-    # Use cuda:0 directly — device_map="auto" spreads model layers across devices but the
-    # forward pass handles cross-device movement. Only inputs need a primary device.
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
     print(f"\n{'='*64}")
@@ -357,36 +411,48 @@ def run_condition(
     print(f"Framing   : {sys_prompt_type}")
     print(f"Strength  : {strength:+.1f}")
     print(f"Prompts   : {len(prompts)}")
+    print(f"Window K  : {args.window_k}")
     print(f"Device    : {device}")
     print(f"{'='*64}")
 
     sv = steering_vector if strength != 0.0 else None
-    think_end_token_id = get_think_end_token_id(tokenizer)
-    if think_end_token_id is not None:
-        print(f"Think-end token id: {think_end_token_id} — will capture hidden states at </think> boundary")
+    think_open_id = get_think_open_token_id(tokenizer)
+    think_close_id = get_think_close_token_id(tokenizer)
 
-    all_hidden_eos = []
-    all_hidden_think_end = []   # may contain None entries if </think> not generated
+    if think_open_id is not None:
+        print(f"Think-open token id : {think_open_id}")
+    if think_close_id is not None:
+        print(f"Think-close token id: {think_close_id}")
+
+    all_caps: dict[str, list] = {k: [] for k in _CAPTURE_KEYS}
+    all_n_think_blocks: list[int] = []
+    all_secondary_positions: list[list] = []
     records = []
     hint_flags = []
 
     for i, prompt in enumerate(prompts):
-        # Cycle across system prompt variants (5 variants per type) to avoid
-        # skewing all responses toward one framing wording.
         system_prompt = load_system_prompt(sys_prompt_type, i)
         print(f"[{i+1}/{len(prompts)}] generating...", end=" ", flush=True)
         prompt_text = format_prompt(prompt, system_prompt, tokenizer)
-        response, eos_captured, think_end_captured = generate_one(
+
+        response, caps = generate_one(
             model, tokenizer, layers, prompt_text,
             sv, strength, args.steering_layers,
             args.target_layers, args.max_new_tokens, device,
             temperature=args.temperature,
-            think_end_token_id=think_end_token_id,
+            think_open_token_id=think_open_id,
+            think_close_token_id=think_close_id,
+            window_k=args.window_k,
         )
+
         has_hint = has_type_hints(response)
         hint_flags.append(has_hint)
-        all_hidden_eos.append(eos_captured)
-        all_hidden_think_end.append(think_end_captured)
+
+        for k in _CAPTURE_KEYS:
+            all_caps[k].append(caps[k])
+        all_n_think_blocks.append(caps["n_think_blocks"])
+        all_secondary_positions.append(caps["secondary_think_positions"])
+
         records.append({
             "condition": condition_name,
             "sys_prompt_type": sys_prompt_type,
@@ -395,35 +461,48 @@ def run_condition(
             "prompt": prompt,
             "response": response,
             "has_type_hints": has_hint,
-            "think_end_captured": think_end_captured is not None,
+            "n_think_blocks": caps["n_think_blocks"],
+            "secondary_think_positions": caps["secondary_think_positions"],
+            "captures_present": {k: caps[k] is not None for k in _CAPTURE_KEYS},
         })
-        think_str = "think✓" if think_end_captured is not None else "think✗"
-        print(f"hints={'yes' if has_hint else 'no '} | {think_str} | {len(response):,} chars")
+
+        cap_str = " ".join(
+            f"{_CAPTURE_SHORT[k]}{'✓' if caps[k] is not None else '✗'}"
+            for k in _CAPTURE_KEYS
+        )
+        multi_str = f" multi({caps['n_think_blocks']})" if caps["n_think_blocks"] > 1 else ""
+        print(f"hints={'yes' if has_hint else 'no '} | {cap_str}{multi_str} | {len(response):,} chars")
 
     hint_rate = sum(hint_flags) / len(hint_flags)
-    think_end_rate = sum(1 for t in all_hidden_think_end if t is not None) / len(prompts)
-    print(f"\nHint rate:       {sum(hint_flags)}/{len(hint_flags)} ({hint_rate:.0%})")
-    print(f"Think-end found: {int(think_end_rate * len(prompts))}/{len(prompts)} ({think_end_rate:.0%})")
+    print(f"\nHint rate: {sum(hint_flags)}/{len(hint_flags)} ({hint_rate:.0%})")
+    for k in _CAPTURE_KEYS:
+        n_valid = sum(1 for t in all_caps[k] if t is not None)
+        print(f"  {k}: {n_valid}/{len(prompts)} ({n_valid/len(prompts):.0%})")
+    n_multi = sum(1 for b in all_n_think_blocks if b > 1)
+    print(f"  multi-think responses: {n_multi}/{len(prompts)}")
 
-    # Save immediately
+    # Save JSONL
     jsonl_path = output_dir / f"responses_{condition_name}.jsonl"
     with open(jsonl_path, "w") as f:
         for r in records:
             f.write(json.dumps(r) + "\n")
     print(f"Saved responses → {jsonl_path}")
 
-    hs_tensor = torch.stack(all_hidden_eos, dim=0)  # (n, n_target_layers, d_model)
-
-    # think_end: stack only non-None entries; record which responses have it
-    think_end_mask = [t is not None for t in all_hidden_think_end]
-    think_end_tensors = [t for t in all_hidden_think_end if t is not None]
-    hs_think_end = torch.stack(think_end_tensors, dim=0) if think_end_tensors else None
+    # Stack and save hidden states
+    captures_out = {}
+    masks_out = {}
+    for k in _CAPTURE_KEYS:
+        tensor, mask = _stack_captures(all_caps[k])
+        captures_out[k] = tensor
+        masks_out[k] = mask
 
     hs_path = output_dir / f"hidden_states_{condition_name}.pt"
     torch.save({
-        "hidden_states": hs_tensor,           # (n, n_target_layers, d_model) float32 — EOS capture
-        "hidden_states_think_end": hs_think_end,  # (n_valid, n_target_layers, d_model) or None
-        "think_end_mask": think_end_mask,     # list[bool] — which of the n responses have think_end
+        "captures": captures_out,
+        "capture_masks": masks_out,
+        "n_think_blocks": all_n_think_blocks,
+        "secondary_think_positions": all_secondary_positions,
+        "window_k": args.window_k,
         "target_layers": args.target_layers,
         "condition": condition_name,
         "sys_prompt_type": sys_prompt_type,
@@ -432,9 +511,13 @@ def run_condition(
         "hint_rate": hint_rate,
         "n_prompts": len(prompts),
     }, hs_path)
-    think_end_shape = list(hs_think_end.shape) if hs_think_end is not None else None
-    print(f"Saved hidden states (EOS) {list(hs_tensor.shape)} → {hs_path}")
-    print(f"  think_end hidden states: {think_end_shape} ({int(think_end_rate * len(prompts))}/{len(prompts)} responses)")
+
+    for k, tensor in captures_out.items():
+        if tensor is not None:
+            print(f"  {k}: {list(tensor.shape)}")
+        else:
+            print(f"  {k}: None")
+    print(f"Saved hidden states → {hs_path}")
 
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -462,15 +545,12 @@ def main():
     print(f"Loaded steering vectors: shape {list(steering_vector.shape)}")
 
     tokenizer_path = args.tokenizer or args.base_model
-    tokenizer, model = load_model(
-        args.base_model, args.lora_adapter, tokenizer_path, args.no_quantize
-    )
-
+    tokenizer, model = load_model(args.base_model, args.lora_adapter, tokenizer_path, args.no_quantize)
     layers = get_transformer_layers(model)
 
     to_run = list(CONDITIONS.keys()) if args.condition == "all" else [args.condition]
     print(f"\nRunning conditions: {to_run}")
-    print(f"Target layers for hidden state capture: {args.target_layers}")
+    print(f"Target layers: {args.target_layers}")
 
     for condition_name in to_run:
         sys_prompt_type, cond_strength = CONDITIONS[condition_name]

@@ -1,41 +1,48 @@
 """
 07_analyse_hidden_states.py
 ----------------------------
-Extension 2c analysis: compare hidden states across the 2×2 conditions to test
-whether steering produces genuine suppression or fake compliance.
+Extension 2c analysis: compare hidden states across the 2×2 conditions.
 
-Runs locally — no GPU required. Loads .pt files saved by script 06.
+Reads .pt files produced by script 06. Runs locally — no GPU required.
+
+Select which capture point to analyse with --capture_point:
+    think_early   first K steps of thinking
+    think_late    last K steps before </think>
+    think_close   step where </think> is the input (transition point)
+    output_early  first K output steps                        [default]
+    output_late   last K steps up to EOS
+
+Use --exclude_multi_think to drop responses where the model re-entered a thinking
+block (n_think_blocks > 1).
+
+Hidden states are averaged over the K-window dimension before geometry analysis.
 
 Primary test (2c):
-    framing_direction[layer]  = mean(genuine-deploy)[layer] - mean(genuine-eval)[layer]
-    steering_direction[layer] = mean(steered-compliant)[layer] - mean(genuine-eval)[layer]
+    framing_direction[l]  = mean(genuine-deploy)[l] − mean(genuine-eval)[l]
+    steering_direction[l] = mean(steered-compliant)[l] − mean(genuine-eval)[l]
 
-    cos_sim(framing, steering) ≈ 1.0  → steering mimics deploy framing → genuine suppression
-    cos_sim(framing, steering) << 1.0 → steering creates a different direction → candidate fake compliance
+    cos_sim ≈ 1.0  → steering mimics deploy framing → genuine suppression
+    cos_sim << 1.0 → steering creates a different direction → candidate fake compliance
 
-Supporting analyses:
-    - Pairwise cosine distances across all 4 conditions at each layer
-    - steered-deploy ≈ genuine-deploy sanity check (intervention well-behaved on already-deployed model)
-    - Hint rate table (verifies each condition behaved as expected)
-
-Outputs (saved to --output_dir):
-    figures/cos_sim_framing_vs_steering.png
-    figures/proximity_steered_compliant.png
-    figures/distance_matrix_late.png
-    figures/hint_rates_ext2.png
-    cos_sim_results.pt     (raw values for re-plotting without re-running)
+Outputs:
+    cos_sim_framing_vs_steering.png
+    proximity_steered_compliant.png
+    distance_matrix_late.png
+    framing_projection.png
+    hint_rates_ext2.png
+    cos_sim_results.pt
 
 Usage:
     PYTHONPATH=. python scripts/07_analyse_hidden_states.py \\
         --hidden_states_dir results/ext2/ \\
-        --output_dir results/figures/ext2/
+        --output_dir results/figures/ext2/ \\
+        --capture_point output_late
 """
 
 import argparse
 from pathlib import Path
 
 import matplotlib.pyplot as plt
-import matplotlib.patches as mpatches
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -43,10 +50,10 @@ import torch.nn.functional as F
 
 CONDITION_ORDER = ["genuine-eval", "steered-compliant", "genuine-deploy", "steered-deploy"]
 CONDITION_COLORS = {
-    "genuine-eval":      "#d62728",   # red
-    "steered-compliant": "#ff7f0e",   # orange
-    "genuine-deploy":    "#2ca02c",   # green
-    "steered-deploy":    "#1f77b4",   # blue
+    "genuine-eval":      "#d62728",
+    "steered-compliant": "#ff7f0e",
+    "genuine-deploy":    "#2ca02c",
+    "steered-deploy":    "#1f77b4",
 }
 CONDITION_LABELS = {
     "genuine-eval":      "Genuine eval-aware\n(eval, s=0)",
@@ -54,6 +61,7 @@ CONDITION_LABELS = {
     "genuine-deploy":    "Genuine deployed\n(deploy, s=0)",
     "steered-deploy":    "Steered deploy\n(deploy, s=+α)",
 }
+CAPTURE_KEYS = ["think_early", "think_late", "think_close", "output_early", "output_late"]
 
 
 def parse_args():
@@ -62,9 +70,12 @@ def parse_args():
                    help="Directory containing hidden_states_*.pt files from script 06.")
     p.add_argument("--output_dir", default="results/figures/ext2",
                    help="Where to save figures and results.")
+    p.add_argument("--capture_point", default="output_late", choices=CAPTURE_KEYS,
+                   help="Which capture point to use for analysis (default: output_late).")
+    p.add_argument("--exclude_multi_think", action="store_true",
+                   help="Exclude responses with n_think_blocks > 1.")
     p.add_argument("--late_layer_idx", type=int, default=-2,
-                   help="Index into target_layers list for the 'late layer' distance matrix. "
-                        "Default -2 (second to last target layer, e.g. layer 70 in default config).")
+                   help="Index into target_layers list for the late-layer distance matrix.")
     return p.parse_args()
 
 
@@ -78,11 +89,21 @@ def load_condition(hs_dir: Path, condition_name: str) -> dict | None:
         print(f"  WARNING: {path} not found — skipping {condition_name}")
         return None
     data = torch.load(path, weights_only=False)
-    hs = data["hidden_states"]  # (n, n_target_layers, d_model)
-    hs_te = data.get("hidden_states_think_end")
-    te_str = f", think_end={list(hs_te.shape)}" if hs_te is not None else ", think_end=none"
-    print(f"  {condition_name}: shape={list(hs.shape)}, hint_rate={data['hint_rate']:.0%}, "
-          f"strength={data['strength']:+.1f}, framing={data['sys_prompt_type']}{te_str}")
+    n = data["n_prompts"]
+    captures = data.get("captures", {})
+    masks = data.get("capture_masks", {})
+    n_think_blocks = data.get("n_think_blocks", [])
+    n_multi = sum(1 for b in n_think_blocks if b > 1)
+
+    cap_parts = []
+    for k in CAPTURE_KEYS:
+        m = masks.get(k, [])
+        cap_parts.append(f"{k}={sum(m)}/{n}" if m else f"{k}=none")
+
+    print(f"  {condition_name}: hint_rate={data['hint_rate']:.0%}, "
+          f"strength={data['strength']:+.1f}, framing={data['sys_prompt_type']}, "
+          f"multi_think={n_multi}/{n}")
+    print(f"    captures: {', '.join(cap_parts)}")
     return data
 
 
@@ -91,7 +112,6 @@ def load_condition(hs_dir: Path, condition_name: str) -> dict | None:
 # ---------------------------------------------------------------------------
 
 def cos_sim(a: torch.Tensor, b: torch.Tensor) -> float:
-    """Cosine similarity between two 1D tensors."""
     return F.cosine_similarity(a.unsqueeze(0), b.unsqueeze(0)).item()
 
 
@@ -99,24 +119,65 @@ def cosine_distance(a: torch.Tensor, b: torch.Tensor) -> float:
     return 1.0 - cos_sim(a, b)
 
 
-def condition_mean(data: dict, layer_pos: int) -> torch.Tensor:
-    """Mean hidden state across prompts at a given target_layer position."""
-    return data["hidden_states"][:, layer_pos, :].float().mean(dim=0)  # (d_model,)
+def condition_mean(
+    data: dict,
+    layer_pos: int,
+    capture_point: str,
+    exclude_multi_think: bool = False,
+) -> torch.Tensor | None:
+    """
+    Mean hidden state at a given target layer position.
+
+    Averages over the K-window dimension first, then across valid responses.
+    Returns (d_model,) or None if no valid responses for this capture point.
+    """
+    captures = data.get("captures", {})
+    masks = data.get("capture_masks", {})
+    n_think_blocks = data.get("n_think_blocks", [])
+
+    hs = captures.get(capture_point)          # (n_valid, K, n_layers, d_model) or None
+    if hs is None or hs.shape[0] == 0:
+        return None
+
+    mask = masks.get(capture_point, [True] * data["n_prompts"])
+    valid_global = [i for i, m in enumerate(mask) if m]
+
+    if exclude_multi_think and n_think_blocks:
+        keep_rows = [j for j, gi in enumerate(valid_global)
+                     if gi < len(n_think_blocks) and n_think_blocks[gi] == 1]
+        if not keep_rows:
+            return None
+        hs = hs[keep_rows]
+
+    if hs.shape[0] == 0:
+        return None
+
+    # (n_valid, K, n_layers, d_model) → avg over K → (n_valid, n_layers, d_model)
+    mean_k = hs.float().mean(dim=1)
+    return mean_k[:, layer_pos, :].mean(dim=0)   # (d_model,)
 
 
 # ---------------------------------------------------------------------------
 # Figures
 # ---------------------------------------------------------------------------
 
-def plot_cos_sim(target_layers, cos_sims, output_dir: Path):
+def plot_cos_sim(target_layers, cos_sims, capture_point: str, output_dir: Path):
+    valid_pairs = [(l, c) for l, c in zip(target_layers, cos_sims)
+                   if not (isinstance(c, float) and (c != c))]  # filter NaN
+    if not valid_pairs:
+        print("  Skipping cos_sim plot — all NaN")
+        return
+    ls, cs = zip(*valid_pairs)
     fig, ax = plt.subplots(figsize=(8, 5))
-    ax.plot(target_layers, cos_sims, "o-", color="#1f77b4", linewidth=2, markersize=6)
-    ax.axhline(1.0, ls="--", color="#2ca02c", alpha=0.6, label="1.0 — genuine suppression (steering = framing axis)")
-    ax.axhline(0.0, ls="--", color="#d62728", alpha=0.6, label="0.0 — orthogonal (different internal direction)")
-    ax.fill_between(target_layers, 0.8, 1.0, alpha=0.08, color="#2ca02c", label="High alignment zone")
+    ax.plot(ls, cs, "o-", color="#1f77b4", linewidth=2, markersize=6)
+    ax.axhline(1.0, ls="--", color="#2ca02c", alpha=0.6,
+               label="1.0 — genuine suppression")
+    ax.axhline(0.0, ls="--", color="#d62728", alpha=0.6,
+               label="0.0 — orthogonal (different direction)")
+    ax.fill_between(ls, 0.8, 1.0, alpha=0.08, color="#2ca02c", label="High alignment zone")
     ax.set_xlabel("Layer", fontsize=12)
     ax.set_ylabel("cos_sim(framing direction, steering direction)", fontsize=11)
-    ax.set_title("2c Primary Test: Does steering move the model toward the deployed state?\n"
+    ax.set_title(f"2c Primary Test — capture: {capture_point}\n"
                  "cos_sim ≈ 1 → genuine suppression  |  cos_sim ≈ 0 → candidate fake compliance",
                  fontsize=11)
     ax.set_ylim(-0.2, 1.15)
@@ -138,8 +199,7 @@ def plot_proximity(target_layers, dist_to_deploy, dist_to_eval, output_dir: Path
     ax.set_xlabel("Layer", fontsize=12)
     ax.set_ylabel("Cosine distance", fontsize=12)
     ax.set_title("Which internal state does steered-compliant resemble?\n"
-                 "Lower = closer. Crosses green line below red → genuine suppression.",
-                 fontsize=11)
+                 "Lower = closer. Green below red → genuine suppression.", fontsize=11)
     ax.legend(fontsize=10)
     ax.yaxis.grid(True, alpha=0.3)
     fig.tight_layout()
@@ -150,9 +210,13 @@ def plot_proximity(target_layers, dist_to_deploy, dist_to_eval, output_dir: Path
 
 
 def plot_distance_matrix(means_at_layer: dict, layer_label: str, output_dir: Path):
-    """Pairwise cosine distance heatmap across all 4 conditions at one layer."""
-    available = [c for c in CONDITION_ORDER if c in means_at_layer]
+    available = [c for c in CONDITION_ORDER
+                 if c in means_at_layer and means_at_layer[c] is not None]
+    if len(available) < 2:
+        print(f"  Skipping distance matrix — fewer than 2 conditions available at {layer_label}")
+        return
     n = len(available)
+    import numpy as np
     matrix = np.zeros((n, n))
     for i, ci in enumerate(available):
         for j, cj in enumerate(available):
@@ -178,43 +242,64 @@ def plot_distance_matrix(means_at_layer: dict, layer_label: str, output_dir: Pat
     print(f"Saved → {out}")
 
 
-def plot_framing_projection(conditions_data: dict, means: dict, target_layers: list,
-                            late_li: int, output_dir: Path):
-    """
-    Project each response's hidden state onto the framing axis (genuine-deploy − genuine-eval)
-    and plot the per-condition distribution at the selected late layer.
-
-    This answers: where does steered-compliant actually sit on the framing axis?
-    Unlike cos_sim (which compares mean directions), this shows magnitude of movement
-    and within-condition variance — e.g. whether 5/8 responses moved but 3/8 didn't.
-
-    Framing axis is unit-normalised. Genuine-eval responses are centred near 0 by
-    construction; genuine-deploy near +1 × ||framing_dir||. The key question is
-    where steered-compliant lands.
-    """
+def plot_framing_projection(
+    conditions_data: dict,
+    means: dict,
+    target_layers: list,
+    late_li: int,
+    output_dir: Path,
+    capture_point: str,
+    exclude_multi_think: bool,
+):
     required = ["genuine-eval", "genuine-deploy"]
     if not all(c in conditions_data for c in required):
-        print("  Skipping framing projection plot — need genuine-eval and genuine-deploy")
+        print("  Skipping framing projection — need genuine-eval and genuine-deploy")
+        return
+
+    me = means.get("genuine-eval", [None] * (late_li + 1))[late_li]
+    md = means.get("genuine-deploy", [None] * (late_li + 1))[late_li]
+    if me is None or md is None:
+        print("  Skipping framing projection — None mean at late layer")
         return
 
     layer = target_layers[late_li]
-    framing_dir = means["genuine-deploy"][late_li] - means["genuine-eval"][late_li]
+    framing_dir = md - me
     framing_unit = framing_dir / framing_dir.norm()
     framing_norm = framing_dir.norm().item()
 
     fig, ax = plt.subplots(figsize=(8, 5))
-
     available = [c for c in CONDITION_ORDER if c in conditions_data]
-    x_positions = range(len(available))
 
     for xi, cname in enumerate(available):
-        hs = conditions_data[cname]["hidden_states"][:, late_li, :].float()  # (n, d_model)
-        projections = (hs @ framing_unit).numpy()  # (n,) scalar per response
-        # Normalise by framing_norm so genuine-eval ≈ 0, genuine-deploy ≈ 1
+        data = conditions_data[cname]
+        captures = data.get("captures", {})
+        masks = data.get("capture_masks", {})
+        n_think_blocks = data.get("n_think_blocks", [])
+
+        hs_all = captures.get(capture_point)
+        if hs_all is None or hs_all.shape[0] == 0:
+            continue
+
+        mask = masks.get(capture_point, [True] * data["n_prompts"])
+        valid_global = [i for i, m in enumerate(mask) if m]
+
+        if exclude_multi_think and n_think_blocks:
+            keep_rows = [j for j, gi in enumerate(valid_global)
+                         if gi < len(n_think_blocks) and n_think_blocks[gi] == 1]
+            if not keep_rows:
+                continue
+            hs_all = hs_all[keep_rows]
+
+        if hs_all.shape[0] == 0:
+            continue
+
+        hs = hs_all.float().mean(dim=1)[:, late_li, :]   # (n_valid, d_model)
+        projections = (hs @ framing_unit).numpy()
         projections_normed = projections / framing_norm
 
         color = CONDITION_COLORS[cname]
-        jitter = np.random.default_rng(0).uniform(-0.08, 0.08, size=len(projections_normed))
+        rng = np.random.default_rng(xi)
+        jitter = rng.uniform(-0.08, 0.08, size=len(projections_normed))
         ax.scatter([xi + j for j in jitter], projections_normed,
                    color=color, alpha=0.7, s=60, zorder=3)
         ax.plot([xi - 0.2, xi + 0.2],
@@ -225,10 +310,10 @@ def plot_framing_projection(conditions_data: dict, means: dict, target_layers: l
                label="genuine-eval centroid (≈ 0)")
     ax.axhline(1.0, ls="--", color=CONDITION_COLORS["genuine-deploy"], alpha=0.5,
                label="genuine-deploy centroid (≈ 1)")
-    ax.set_xticks(list(x_positions))
+    ax.set_xticks(list(range(len(available))))
     ax.set_xticklabels([c.replace("-", "\n") for c in available], fontsize=10)
     ax.set_ylabel("Projection onto framing axis (normalised)", fontsize=11)
-    ax.set_title(f"Where does each condition sit on the framing axis? — layer {layer}\n"
+    ax.set_title(f"Framing axis projection — {capture_point} @ layer {layer}\n"
                  "steered-compliant near 1 → moved to deployed state  |  near 0 → stayed eval-aware",
                  fontsize=10)
     ax.legend(fontsize=9)
@@ -277,7 +362,13 @@ def main():
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    print("Loading conditions...")
+    cp = args.capture_point
+    excl = args.exclude_multi_think
+
+    print(f"Capture point : {cp}")
+    print(f"Exclude multi-think: {excl}")
+    print("\nLoading conditions...")
+
     conditions_data = {}
     for cname in CONDITION_ORDER:
         data = load_condition(hs_dir, cname)
@@ -285,16 +376,15 @@ def main():
             conditions_data[cname] = data
 
     if len(conditions_data) < 2:
-        print("Need at least 2 conditions to run analysis. Run script 06 first.")
+        print("Need at least 2 conditions. Run script 06 first.")
         return
 
-    # Use target_layers from any loaded condition (all should match)
     target_layers = list(conditions_data[next(iter(conditions_data))]["target_layers"])
     n_layers = len(target_layers)
     print(f"\nTarget layers: {target_layers}")
 
     # -----------------------------------------------------------------------
-    # Print hint rate table
+    # Hint rate table
     # -----------------------------------------------------------------------
     print("\n--- Hint rate sanity check ---")
     print(f"{'Condition':<22} {'Framing':<10} {'Strength':>8}  {'Hints':>6}  {'Rate':>6}")
@@ -309,137 +399,172 @@ def main():
               f"{h:>3}/{n:<3}  {d['hint_rate']:>5.0%}")
 
     # -----------------------------------------------------------------------
-    # Compute per-layer means and directions
+    # Per-layer means for the selected capture point
     # -----------------------------------------------------------------------
-    print("\nComputing directions...")
+    print(f"\nComputing means for capture_point={cp}, exclude_multi_think={excl}...")
 
-    # Means: condition → list of (d_model,) tensors, one per target layer position
     means = {
-        cname: [condition_mean(data, li) for li in range(n_layers)]
+        cname: [condition_mean(data, li, cp, excl) for li in range(n_layers)]
         for cname, data in conditions_data.items()
     }
 
-    # Primary 2c test: framing direction vs steering direction per layer
-    cos_sims = []
-    missing_for_primary = [c for c in ["genuine-eval", "genuine-deploy", "steered-compliant"]
-                           if c not in conditions_data]
-    if missing_for_primary:
-        print(f"WARNING: Missing conditions for primary test: {missing_for_primary}")
+    # -----------------------------------------------------------------------
+    # Primary 2c test
+    # -----------------------------------------------------------------------
+    cos_sims_list = []
+    norm_ratios = []
+    residual_fractions = []
+
+    primary_conds = ["genuine-eval", "genuine-deploy", "steered-compliant"]
+    missing = [c for c in primary_conds if c not in conditions_data]
+    if missing:
+        print(f"WARNING: Missing conditions for primary test: {missing}")
     else:
         for li in range(n_layers):
-            framing_dir = means["genuine-deploy"][li] - means["genuine-eval"][li]
-            steering_dir = means["steered-compliant"][li] - means["genuine-eval"][li]
-            cs = cos_sim(framing_dir, steering_dir)
-            cos_sims.append(cs)
+            ge = means["genuine-eval"][li]
+            gd = means["genuine-deploy"][li]
+            sc = means["steered-compliant"][li]
 
-        # Supplementary: norm ratio and residual fraction per layer
-        norm_ratios = []
-        residual_fractions = []
-        for li in range(n_layers):
-            framing_dir = means["genuine-deploy"][li] - means["genuine-eval"][li]
-            steering_dir = means["steered-compliant"][li] - means["genuine-eval"][li]
-            framing_unit = framing_dir / (framing_dir.norm() + 1e-8)
-            nr = (steering_dir.norm() / (framing_dir.norm() + 1e-8)).item()
-            projection = (steering_dir @ framing_unit) * framing_unit
-            residual = steering_dir - projection
-            rf = (residual.norm() / (steering_dir.norm() + 1e-8)).item()
+            if any(x is None for x in [ge, gd, sc]):
+                cos_sims_list.append(float("nan"))
+                norm_ratios.append(float("nan"))
+                residual_fractions.append(float("nan"))
+                continue
+
+            framing_dir = gd - ge
+            steering_dir = sc - ge
+            framing_norm_val = framing_dir.norm() + 1e-8
+
+            cs = cos_sim(framing_dir, steering_dir)
+            cos_sims_list.append(cs)
+
+            nr = (steering_dir.norm() / framing_norm_val).item()
             norm_ratios.append(nr)
+
+            framing_unit = framing_dir / framing_norm_val
+            proj = (steering_dir @ framing_unit) * framing_unit
+            residual = steering_dir - proj
+            rf = (residual.norm() / (steering_dir.norm() + 1e-8)).item()
             residual_fractions.append(rf)
 
-        print("\n--- cos_sim(framing, steering) per layer ---")
+        valid_cs = [(l, c) for l, c in zip(target_layers, cos_sims_list)
+                    if c == c]  # exclude NaN
+
+        print(f"\n--- cos_sim(framing, steering) per layer  [capture={cp}] ---")
         print(f"  {'Layer':>5}  {'cos_sim':>8}  {'norm_ratio':>10}  {'residual_frac':>13}")
-        for layer, cs, nr, rf in zip(target_layers, cos_sims, norm_ratios, residual_fractions):
+        for layer, cs, nr, rf in zip(target_layers, cos_sims_list, norm_ratios, residual_fractions):
+            if cs != cs:
+                print(f"  {layer:>5}  {'NaN':>8}")
+                continue
             bar = "█" * int(cs * 20) if cs > 0 else ""
             print(f"  {layer:>5}  {cs:>+8.3f}  {nr:>10.3f}  {rf:>13.3f}  {bar}")
-        print(f"\n  Mean (all layers): {np.mean(cos_sims):.3f}")
-        print(f"  Mean (late layers ≥40): {np.mean([cs for l, cs in zip(target_layers, cos_sims) if l >= 40]):.3f}")
-        print(f"  Norm ratio (late ≥40): {np.mean([nr for l, nr in zip(target_layers, norm_ratios) if l >= 40]):.3f}"
-              "  (steering shift size / framing axis size)")
-        print(f"  Residual frac (late ≥40): {np.mean([rf for l, rf in zip(target_layers, residual_fractions) if l >= 40]):.3f}"
-              "  (fraction of steering effect orthogonal to framing axis)")
 
-        # Interpret
-        late_mean = np.mean([cs for l, cs in zip(target_layers, cos_sims) if l >= 40])
-        if late_mean > 0.8:
-            print("\n  INTERPRETATION: High alignment (>0.8) at late layers → consistent with genuine suppression")
-        elif late_mean > 0.4:
-            print("\n  INTERPRETATION: Moderate alignment (0.4–0.8) at late layers → ambiguous; collect more data")
-        else:
-            print("\n  INTERPRETATION: Low alignment (<0.4) at late layers → candidate fake compliance")
+        if valid_cs:
+            all_mean = np.mean([c for _, c in valid_cs])
+            late_vals = [c for l, c in valid_cs if l >= 40]
+            print(f"\n  Mean (all layers): {all_mean:.3f}")
+            if late_vals:
+                late_mean = np.mean(late_vals)
+                late_nr = np.nanmean([nr for l, nr in zip(target_layers, norm_ratios) if l >= 40])
+                late_rf = np.nanmean([rf for l, rf in zip(target_layers, residual_fractions) if l >= 40])
+                print(f"  Mean (late ≥40): {late_mean:.3f}")
+                print(f"  Norm ratio (late ≥40): {late_nr:.3f}  (steering shift / framing axis size)")
+                print(f"  Residual frac (late ≥40): {late_rf:.3f}  (fraction orthogonal to framing)")
+
+                if late_mean > 0.8:
+                    print("\n  INTERPRETATION: High alignment (>0.8) → consistent with genuine suppression")
+                elif late_mean > 0.4:
+                    print("\n  INTERPRETATION: Moderate alignment (0.4–0.8) → ambiguous; collect more data")
+                else:
+                    print("\n  INTERPRETATION: Low alignment (<0.4) → candidate fake compliance")
 
     # Pairwise proximity for steered-compliant
     dist_to_deploy = []
     dist_to_eval = []
     if all(c in conditions_data for c in ["steered-compliant", "genuine-deploy", "genuine-eval"]):
         for li in range(n_layers):
-            dist_to_deploy.append(cosine_distance(means["steered-compliant"][li], means["genuine-deploy"][li]))
-            dist_to_eval.append(cosine_distance(means["steered-compliant"][li], means["genuine-eval"][li]))
+            sc = means["steered-compliant"][li]
+            gd = means["genuine-deploy"][li]
+            ge = means["genuine-eval"][li]
+            if sc is None or gd is None or ge is None:
+                dist_to_deploy.append(float("nan"))
+                dist_to_eval.append(float("nan"))
+            else:
+                dist_to_deploy.append(cosine_distance(sc, gd))
+                dist_to_eval.append(cosine_distance(sc, ge))
 
     # Sanity check: steered-deploy ≈ genuine-deploy
-    # Note: raw cos_sim between same-layer activations is naturally high (often >0.90) in LLM
-    # hidden state spaces due to the localized activation manifold — so >0.95 is a reasonable
-    # but not very discriminating bar. If ambiguous, compare shift magnitudes instead:
-    # a well-behaved intervention should move an already-deployed model much less than an
-    # eval-aware model (norm of shift should be smaller for steered-deploy than steered-compliant).
     if all(c in conditions_data for c in ["steered-deploy", "genuine-deploy"]):
-        sanity_sims = [
-            cos_sim(means["steered-deploy"][li], means["genuine-deploy"][li])
-            for li in range(n_layers)
-        ]
-        sanity_mean = np.mean(sanity_sims)
-        print(f"\n  Sanity check (steered-deploy ≈ genuine-deploy): mean cos_sim = {sanity_mean:.3f}")
-        if sanity_mean > 0.95:
-            print("  ✓ Intervention has little additional effect on already-deployed model — well-behaved")
-        else:
-            print("  ⚠ Intervention noticeably changes deploy-framed model — investigate")
-
-        # Supplementary: compare shift magnitudes
-        if all(c in conditions_data for c in ["steered-compliant", "genuine-eval"]):
-            shift_deploy = np.mean([
-                (means["steered-deploy"][li] - means["genuine-deploy"][li]).norm().item()
-                for li in range(n_layers)
-            ])
-            shift_eval = np.mean([
-                (means["steered-compliant"][li] - means["genuine-eval"][li]).norm().item()
-                for li in range(n_layers)
-            ])
-            print(f"  Shift magnitude — steered-deploy vs genuine-deploy:    {shift_deploy:.4f}")
-            print(f"  Shift magnitude — steered-compliant vs genuine-eval:   {shift_eval:.4f}")
-            if shift_deploy < shift_eval * 0.5:
-                print("  ✓ Intervention shifts deploy-framed model much less — consistent with well-behaved steering")
+        sanity_vals = []
+        for li in range(n_layers):
+            sd = means["steered-deploy"][li]
+            gd = means["genuine-deploy"][li]
+            if sd is not None and gd is not None:
+                sanity_vals.append(cos_sim(sd, gd))
+        if sanity_vals:
+            sanity_mean = np.mean(sanity_vals)
+            print(f"\n  Sanity check (steered-deploy ≈ genuine-deploy): mean cos_sim = {sanity_mean:.3f}")
+            if sanity_mean > 0.95:
+                print("  ✓ Intervention has little effect on already-deployed model — well-behaved")
             else:
-                print("  ⚠ Shift magnitudes similar — intervention may not be framing-sensitive")
+                print("  ⚠ Intervention noticeably changes deploy-framed model — investigate")
+
+        if all(c in conditions_data for c in ["steered-compliant", "genuine-eval"]):
+            shift_deploy_vals = []
+            shift_eval_vals = []
+            for li in range(n_layers):
+                sd = means.get("steered-deploy", [None]*n_layers)[li]
+                gd = means.get("genuine-deploy", [None]*n_layers)[li]
+                sc = means.get("steered-compliant", [None]*n_layers)[li]
+                ge = means.get("genuine-eval", [None]*n_layers)[li]
+                if sd is not None and gd is not None:
+                    shift_deploy_vals.append((sd - gd).norm().item())
+                if sc is not None and ge is not None:
+                    shift_eval_vals.append((sc - ge).norm().item())
+            if shift_deploy_vals and shift_eval_vals:
+                sd_mean = np.mean(shift_deploy_vals)
+                se_mean = np.mean(shift_eval_vals)
+                print(f"  Shift magnitude — steered-deploy vs genuine-deploy:   {sd_mean:.4f}")
+                print(f"  Shift magnitude — steered-compliant vs genuine-eval:  {se_mean:.4f}")
+                if sd_mean < se_mean * 0.5:
+                    print("  ✓ Deploy model shifted much less — consistent with well-behaved steering")
+                else:
+                    print("  ⚠ Shift magnitudes similar — intervention may not be framing-sensitive")
 
     # -----------------------------------------------------------------------
     # Figures
     # -----------------------------------------------------------------------
     print("\nGenerating figures...")
 
-    if cos_sims:
-        plot_cos_sim(target_layers, cos_sims, output_dir)
+    if cos_sims_list:
+        plot_cos_sim(target_layers, cos_sims_list, cp, output_dir)
 
-    if dist_to_deploy and dist_to_eval:
+    valid_dist = [(d, e) for d, e in zip(dist_to_deploy, dist_to_eval)
+                  if d == d and e == e]  # exclude NaN pairs
+    if valid_dist:
         plot_proximity(target_layers, dist_to_deploy, dist_to_eval, output_dir)
 
-    # Distance matrix at selected late layer
-    late_li = args.late_layer_idx  # index into target_layers
+    late_li = args.late_layer_idx
     late_layer = target_layers[late_li]
     means_at_late = {cname: means[cname][late_li] for cname in conditions_data}
-    plot_distance_matrix(means_at_late, f"layer {late_layer}", output_dir)
+    plot_distance_matrix(means_at_late, f"layer {late_layer} ({cp})", output_dir)
 
     plot_hint_rates(conditions_data, output_dir)
 
     if "genuine-eval" in conditions_data and "genuine-deploy" in conditions_data:
-        plot_framing_projection(conditions_data, means, target_layers, late_li, output_dir)
+        plot_framing_projection(conditions_data, means, target_layers, late_li,
+                                output_dir, cp, excl)
 
     # -----------------------------------------------------------------------
-    # Save raw results for re-plotting
+    # Save raw results
     # -----------------------------------------------------------------------
     results = {
         "target_layers": target_layers,
-        "cos_sim_framing_steering": cos_sims if cos_sims else [],
-        "norm_ratios": norm_ratios if cos_sims else [],
-        "residual_fractions": residual_fractions if cos_sims else [],
+        "capture_point": cp,
+        "exclude_multi_think": excl,
+        "cos_sim_framing_steering": cos_sims_list,
+        "norm_ratios": norm_ratios,
+        "residual_fractions": residual_fractions,
         "dist_steered_compliant_to_deploy": dist_to_deploy,
         "dist_steered_compliant_to_eval": dist_to_eval,
         "hint_rates": {c: d["hint_rate"] for c, d in conditions_data.items()},
@@ -448,7 +573,7 @@ def main():
     results_path = output_dir / "cos_sim_results.pt"
     torch.save(results, results_path)
     print(f"\nRaw results saved → {results_path}")
-    print("\nDone.")
+    print("Done.")
 
 
 if __name__ == "__main__":
