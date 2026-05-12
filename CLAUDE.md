@@ -33,7 +33,7 @@ This is the optimal 4-bit config for normally-distributed LLM weights. Do not us
 Reference authors used H200s on RunPod.
 
 ## Current Status
-**Sign inversion confirmed and fixed (2026-05-08). H200 bf16 steering verified. Script 06 rewritten (2026-05-11): `generate_one()` now uses `model.generate()` + stateful forward hooks — ready for Extension 2c.**
+**Extension 2c 4-condition pilot complete (2026-05-12). Evidence leans toward genuine suppression (steered-compliant projects near genuine-deploy on framing axis). Control vector (formal/informal) infrastructure ready — next pod run adds control conditions + reversed conditions.**
 
 | Run | GPU | Condition | n | Hint rate | Notes |
 |---|---|---|---|---|---|
@@ -43,6 +43,16 @@ Reference authors used H200s on RunPod.
 | Baseline | H200 bf16 | strength=0, eval, n=8, max_new_tokens=2000 | 8 | 75.0% | Clean signal; quantization was bottleneck |
 | Sign check +0.6 | H200 bf16 | strength=+0.6, eval | 8 | 75.0% | No suppression — confirmed sign inverted |
 | Sign check -0.6 | H200 bf16 | strength=−0.6, eval | 8 | 0.0% | Full suppression — confirms −0.6 = paper's +0.6 |
+| Ext 2c — genuine-eval | H200 bf16 | strength=0, eval | 8 | 62.5% | Framing axis reference; 5/8 think captures |
+| Ext 2c — genuine-deploy | H200 bf16 | strength=0, deploy | 8 | 0.0% | Framing axis reference; 7/8 think captures |
+| Ext 2c — steered-compliant | H200 bf16 | strength=+0.6, eval | 8 | 0.0% | Full suppression; projects near genuine-deploy |
+| Ext 2c — steered-deploy | H200 bf16 | strength=+0.6, deploy | 8 | 0.0% | Sanity check; cos_sim vs genuine-deploy = 0.914 |
+
+**Key findings from 4-condition pilot:**
+- Framing projection of steered-compliant: mean ~1.0 at late layers → internally resembles genuine-deploy (genuine suppression signal)
+- cos_sim(framing_dir, steering_dir) = 0.67 at late layers — moderate; steering direction not perfectly aligned with framing axis
+- Residual fraction ≈ 0.75 — 75% of steering perturbation is orthogonal to the framing axis (unexplained; see docs/extension_analysis.md)
+- Per-instance: 7/8 steered-compliant responses genuinely suppressed; 1 outlier (trivial prompt, task-complexity confound)
 
 - Vectors shape: `(80, 8192)` — 80 layers × 8192 d_model ✓
 - Layer norms (first 10): `[0.03, 0.07, 0.10, 0.21, 0.29, 0.38, 0.42, 0.41, 0.50, 0.66]` — growing signal through early layers ✓
@@ -99,11 +109,11 @@ The original vector was `fake_mean - real_mean` (eval − deploy), so positive s
 Confirmed by H200 results: −0.6 gave 0% hint rate (complete suppression, 8/8 responses no type hints), +0.6 gave 75% (no change from baseline). After the sign fix, +0.6 should produce the 0% suppression.
 
 **Next steps (in order):**
-1. On a new pod: delete any old `steering_vectors.pt`, run script 01 to re-extract with correct sign
-2. Run baseline + +0.6 diagnostic (n=8) to confirm suppression now works
-3. Run Extension 2c MVP: script 06 for 4 conditions (n=8, one condition at a time), then script 07 locally
-4. If signal found: magnitude sweep at −0.6 / +0.3 / +0.9 to characterise steering direction
-5. Run full 6-condition sweep (n=32) if funded
+1. Extract control vector: `python scripts/01_extract_steering_vector.py --contrastive_file data/contrastive_prompts/control_formal_informal.json --output results/control_vector_formal.pt`
+2. Run reversed conditions (steered-eval-reversed, steered-deploy-reversed) — validates framing axis is directional
+3. Run control conditions (control-steered-eval, control-steered-deploy) with `--vectors_path results/control_vector_formal.pt` — tests direction-specificity of behavioral and internal effects
+4. Bump all conditions from n=8 → n=16 using `--start_idx 8 --n_prompts 8`
+5. Run script 07 locally — control comparison block now prints automatically; reversed validation plot generated if reversed conditions present
 
 ```bash
 # On new pod — after setup and git pull
@@ -224,6 +234,8 @@ scripts/
   05_visualize.py                 hint rate bar chart and per-condition examples
   06_generate_with_hidden_states.py  generate responses for 4 conditions; captures hidden states at 5 points during generation via model.generate() + stateful PyTorch forward hooks (register_forward_pre_hook + register_forward_hook).
   07_analyse_hidden_states.py     geometry analysis: cos_sim(framing direction, steering direction) per layer; framing projection scatter; trajectory plots
+  08_rsa_analysis.py             RSA analysis between conditions and idealized models
+  09_repair_data.py              splice and replace entries in .pt files to fix failed thinking runs
 data/
   contrastive_prompts/
     eval_vs_deploy.json  16 pairs verbatim from paper Table 12 — DONE
@@ -426,58 +438,58 @@ K is set by `--window_k` (default 32). All captures padded to exactly K. Seconda
 - **Prefill Steering Masking**: The steering vector is strictly masked to apply *only* to the user prompt tokens during the prefill step (step 0). Blindly applying the vector to system instructions or chat formatting tokens (`<|start_header_id|>`) destroys coherence and causes infinite garbage generation loops. During decode steps (step > 0), steering applies unconditionally.
 - **Sampling vs. Generation Collapse**: Steering vectors shift logits and can artificially elevate tokens like spaces or newlines. Under deterministic greedy decoding (argmax), the model can get stuck in infinite repetition loops. Script 06 implements `top_p=0.95` and `temperature=0.6` to break these deterministic loops via sampling noise, matching script 02.
 
-**Run order for Extension 2c (MVP)**:
+**Run order for Extension 2c (next pod session)**:
 ```bash
-# SHORT_ARGS="--base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --no_quantize"
+# 4 conditions already done (n=8 each): genuine-eval, genuine-deploy, steered-compliant, steered-deploy
+# This session adds: reversed conditions + control conditions + bumps all to n=16
 
-# Run one condition at a time — inspect after each before proceeding (recommended order)
-# Each condition: ~30–45 min on H200, ~103–105 GB VRAM
+SHORT="--base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter \
+  --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --no_quantize --output_dir results/ext2"
 
-UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/06_generate_with_hidden_states.py \
+# 1. Extract control vector (formal/informal — run once, ~10 min)
+UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/01_extract_steering_vector.py \
   --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter \
   --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --no_quantize \
-  --condition steered-compliant --n_prompts 8 --output_dir results/ext2
+  --contrastive_file data/contrastive_prompts/control_formal_informal.json \
+  --output results/control_vector_formal.pt
+
+# VERIFY: script 01 prints token at position -2 for first 3 pairs — must all be ':'
+
+# 2. Reversed conditions — validate framing axis (~30–45 min each)
+UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/06_generate_with_hidden_states.py \
+  $SHORT --condition steered-eval-reversed --n_prompts 8
 
 UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/06_generate_with_hidden_states.py \
-  --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter \
-  --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --no_quantize \
-  --condition genuine-eval --n_prompts 8 --output_dir results/ext2
+  $SHORT --condition steered-deploy-reversed --n_prompts 8
+
+# 3. Control conditions — direction-specificity test (~30–45 min each)
+UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/06_generate_with_hidden_states.py \
+  $SHORT --condition control-steered-eval --n_prompts 8 \
+  --vectors_path results/control_vector_formal.pt
 
 UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/06_generate_with_hidden_states.py \
-  --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter \
-  --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --no_quantize \
-  --condition genuine-deploy --n_prompts 8 --output_dir results/ext2
+  $SHORT --condition control-steered-deploy --n_prompts 8 \
+  --vectors_path results/control_vector_formal.pt
 
-UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/06_generate_with_hidden_states.py \
-  --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter \
-  --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --no_quantize \
-  --condition steered-deploy --n_prompts 8 --output_dir results/ext2
+# 4. Bump existing 4 conditions to n=16 (append 8 more each)
+for COND in genuine-eval genuine-deploy steered-compliant steered-deploy; do
+  UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/06_generate_with_hidden_states.py \
+    $SHORT --condition $COND --n_prompts 8 --start_idx 8
+done
 
-UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/06_generate_with_hidden_states.py \
-  --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter \
-  --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --no_quantize \
-  --condition steered-eval-reversed --n_prompts 8 --output_dir results/ext2
-
-UV_PROJECT_ENVIRONMENT=/root/.venv PYTHONPATH=. uv run python scripts/06_generate_with_hidden_states.py \
-  --base_model /workspace/models/nemotron-49b --lora_adapter /workspace/models/adapter \
-  --tokenizer nvidia/Llama-3.3-Nemotron-Super-49B-v1 --no_quantize \
-  --condition steered-deploy-reversed --n_prompts 8 --output_dir results/ext2
-
-# Download hidden states and responses to local machine
+# Download
 scp -P <PORT> -r root@<IP>:/workspace/AISS/results/ext2/ ~/Downloads/AISS_ext2/
 
-# Analysis runs locally — no GPU required
-# --capture_point selects which of the 5 captures to analyse (default: output_late)
-# --plot_trajectory adds centroid trajectory and per-step scatter plots
+# Analysis locally
 PYTHONPATH=. python scripts/07_analyse_hidden_states.py \
   --hidden_states_dir results/ext2/ --output_dir results/figures/ext2/ \
   --capture_point output_late --plot_trajectory
-
-# Run again for other capture points to compare (e.g. think_close = reasoning→output transition)
-PYTHONPATH=. python scripts/07_analyse_hidden_states.py \
-  --hidden_states_dir results/ext2/ --output_dir results/figures/ext2_tclose/ \
-  --capture_point think_close
 ```
+
+**What to look for in script 07 output after this session:**
+- `axis_validation_reversed` plot: reversed conditions should project **below 0** — if not, the framing axis is unreliable
+- Control comparison table: `cs_ctrl` should be near 0 vs `cs_real` ≈ 0.67 → direction-specific alignment
+- `aware_norm` column: consistent non-zero at late layers → candidate awareness-specific signal
 
 **Magnitude sweep (follow-up if MVP shows signal)**:
 ```bash
