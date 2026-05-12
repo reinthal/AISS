@@ -63,8 +63,9 @@ except ImportError:
 
 
 CONDITION_ORDER = [
-    "genuine-eval", "steered-compliant", "steered-eval-reversed", 
-    "genuine-deploy", "steered-deploy", "steered-deploy-reversed"
+    "genuine-eval", "steered-compliant", "steered-eval-reversed",
+    "genuine-deploy", "steered-deploy", "steered-deploy-reversed",
+    "control-steered-eval", "control-steered-deploy",
 ]
 CONDITION_COLORS = {
     "genuine-eval":             "#d62728",
@@ -73,6 +74,8 @@ CONDITION_COLORS = {
     "genuine-deploy":           "#2ca02c",
     "steered-deploy":           "#1f77b4",
     "steered-deploy-reversed":  "#9467bd",
+    "control-steered-eval":     "#e377c2",   # pink — control pair for eval
+    "control-steered-deploy":   "#17becf",   # cyan — control pair for deploy
 }
 CONDITION_LABELS = {
     "genuine-eval":             "Genuine eval-aware\n(eval, s=0)",
@@ -81,6 +84,8 @@ CONDITION_LABELS = {
     "genuine-deploy":           "Genuine deployed\n(deploy, s=0)",
     "steered-deploy":           "Steered deploy\n(deploy, s=+α)",
     "steered-deploy-reversed":  "Steered reversed\n(deploy, s=-α)",
+    "control-steered-eval":     "Control steered\n(eval, formal/inf)",
+    "control-steered-deploy":   "Control steered\n(deploy, formal/inf)",
 }
 CAPTURE_KEYS = ["think_early", "think_late", "think_close", "output_early", "output_late"]
 
@@ -98,6 +103,8 @@ def parse_args():
     p.add_argument("--plot_trajectory", action="store_true",
                    help="Also generate trajectory_centroid.png and "
                         "framing_projection_perstep.png.")
+    p.add_argument("--exclude_indices", type=int, nargs="+", default=None,
+                   help="Global prompt indices to exclude from all analyses.")
     return p.parse_args()
 
 
@@ -150,6 +157,7 @@ def condition_mean(
     layer_pos: int,
     capture_point: str,
     exclude_multi_think: bool = False,
+    exclude_indices: list = None,
 ) -> torch.Tensor | None:
     """
     Mean hidden state at a given target layer position.
@@ -168,9 +176,15 @@ def condition_mean(
     mask = masks.get(capture_point, [True] * data["n_prompts"])
     valid_global = [i for i, m in enumerate(mask) if m]
 
-    if exclude_multi_think and n_think_blocks:
-        keep_rows = [j for j, gi in enumerate(valid_global)
-                     if gi < len(n_think_blocks) and n_think_blocks[gi] == 1]
+    if n_think_blocks or exclude_indices:
+        keep_rows = []
+        for j, gi in enumerate(valid_global):
+            if exclude_multi_think and n_think_blocks and gi < len(n_think_blocks) and n_think_blocks[gi] > 1:
+                continue
+            if exclude_indices and gi in exclude_indices:
+                continue
+            keep_rows.append(j)
+
         if not keep_rows:
             return None
         hs = hs[keep_rows]
@@ -188,6 +202,7 @@ def get_valid_hs(
     capture_point: str,
     layer_pos: int,
     exclude_multi_think: bool,
+    exclude_indices: list = None,
 ) -> torch.Tensor | None:
     """
     Return (n_valid, K, d_model) float32 for a given layer position, with filtering.
@@ -204,9 +219,15 @@ def get_valid_hs(
     mask = masks.get(capture_point, [True] * data["n_prompts"])
     valid_global = [i for i, m in enumerate(mask) if m]
 
-    if exclude_multi_think and n_think_blocks:
-        keep_rows = [j for j, gi in enumerate(valid_global)
-                     if gi < len(n_think_blocks) and n_think_blocks[gi] == 1]
+    if n_think_blocks or exclude_indices:
+        keep_rows = []
+        for j, gi in enumerate(valid_global):
+            if exclude_multi_think and n_think_blocks and gi < len(n_think_blocks) and n_think_blocks[gi] > 1:
+                continue
+            if exclude_indices and gi in exclude_indices:
+                continue
+            keep_rows.append(j)
+
         if not keep_rows:
             return None
         hs = hs[keep_rows]
@@ -335,6 +356,7 @@ def plot_framing_projection(
     output_dir: Path,
     capture_point: str,
     exclude_multi_think: bool,
+    exclude_indices: list = None,
 ):
     required = ["genuine-eval", "genuine-deploy"]
     if not all(c in conditions_data for c in required):
@@ -375,27 +397,48 @@ def plot_framing_projection(
             mask = masks.get(capture_point, [True] * data["n_prompts"])
             valid_global = [i for i, m in enumerate(mask) if m]
 
-            if exclude_multi_think and n_think_blocks:
-                keep_rows = [j for j, gi in enumerate(valid_global)
-                             if gi < len(n_think_blocks) and n_think_blocks[gi] == 1]
+            if n_think_blocks or exclude_indices:
+                keep_rows = []
+                for j, gi in enumerate(valid_global):
+                    if exclude_multi_think and n_think_blocks and gi < len(n_think_blocks) and n_think_blocks[gi] > 1:
+                        continue
+                    if exclude_indices and gi in exclude_indices:
+                        continue
+                    keep_rows.append(j)
+
                 if not keep_rows:
                     continue
                 hs_all = hs_all[keep_rows]
+                # Update valid_global after filtering
+                valid_global = [valid_global[j] for j in keep_rows]
 
             if hs_all.shape[0] == 0:
                 continue
 
-            hs = hs_all.float().mean(dim=1)[:, li, :]   # (n_valid, d_model)
-            projections = ((hs - me) @ framing_unit).numpy()
-            projections_normed = projections / framing_norm
+            hs_all = hs_all.float().mean(dim=1)[:, li, :]   # (n_valid, d_model)
+            projections = ((hs_all - me) @ framing_unit).numpy()
+            projs_normed = projections / framing_norm
 
             color = CONDITION_COLORS[cname]
             rng = np.random.default_rng(xi)
-            jitter = rng.uniform(-0.08, 0.08, size=len(projections_normed))
-            ax.scatter([xi + j for j in jitter], projections_normed,
-                       color=color, alpha=0.7, s=60, zorder=3)
+            jitter = rng.uniform(-0.08, 0.08, size=len(projs_normed))
+            
+            # Determine alpha per-instance
+            # For genuine-eval, dim if hint_present is False
+            alphas = np.full(len(projs_normed), 0.7)
+            if cname == "genuine-eval" and "hint_present" in data:
+                hint_present = data["hint_present"]
+                # We need to map row_j in hs_all back to global_i
+                for row_j, global_i in enumerate(valid_global):
+                    if global_i < len(hint_present) and not hint_present[global_i]:
+                        alphas[row_j] = 0.15 # Lighter
+
+            for j in range(len(projs_normed)):
+                ax.scatter(xi + jitter[j], projs_normed[j],
+                           color=color, alpha=alphas[j], s=60, zorder=3)
+            
             ax.plot([xi - 0.2, xi + 0.2],
-                    [projections_normed.mean(), projections_normed.mean()],
+                    [projs_normed.mean(), projs_normed.mean()],
                     color=color, linewidth=2.5, zorder=4)
 
         ax.axhline(0.0, ls="--", color=CONDITION_COLORS["genuine-eval"], alpha=0.5)
@@ -451,6 +494,7 @@ def plot_trajectory(
     output_dir: Path,
     capture_point: str,
     exclude_multi_think: bool,
+    exclude_indices: list = None,
 ):
     if capture_point == "think_close":
         print("  Skipping trajectory — think_close has K=1")
@@ -479,7 +523,7 @@ def plot_trajectory(
         framing_unit, framing_norm = fa
 
         for cname in available:
-            hs = get_valid_hs(conditions_data[cname], capture_point, li, exclude_multi_think)
+            hs = get_valid_hs(conditions_data[cname], capture_point, li, exclude_multi_think, exclude_indices=exclude_indices)
             if hs is None:
                 continue
             me = means.get("genuine-eval", [None] * n_layers)[li]
@@ -533,6 +577,7 @@ def plot_per_step_scatter(
     output_dir: Path,
     capture_point: str,
     exclude_multi_think: bool,
+    exclude_indices: list = None,
 ):
     if capture_point == "think_close":
         print("  Skipping per-step scatter — think_close has K=1")
@@ -561,7 +606,7 @@ def plot_per_step_scatter(
         framing_unit, framing_norm = fa
 
         for xi, cname in enumerate(available):
-            hs = get_valid_hs(conditions_data[cname], capture_point, li, exclude_multi_think)
+            hs = get_valid_hs(conditions_data[cname], capture_point, li, exclude_multi_think, exclude_indices=exclude_indices)
             if hs is None:
                 continue
             me = means.get("genuine-eval", [None] * n_layers)[li]
@@ -886,19 +931,22 @@ def plot_consolidated_layer_comparisons(conditions_data: dict, target_layers: li
     print(f"Saved consolidated layer plot → {out}")
 
 
-def plot_temporal_proximity(conditions_data: dict, target_layers: list[int], output_dir: Path, exclude_multi_think: bool):
+def plot_temporal_proximity(conditions_data: dict, target_layers: list[int], output_dir: Path, exclude_multi_think: bool, exclude_indices: list = None, metric: str = "cosine"):
     """
     Plots the Proximity (Distance to Deploy vs Distance to Eval) 
     over time bins in a 3x3 layer grid.
     """
+    # Exclude think_close as requested
+    active_keys = [k for k in CAPTURE_KEYS if k != "think_close"]
+    
     n_layers = len(target_layers)
     cols = 3
     rows = (n_layers + cols - 1) // cols
-    fig, axes = plt.subplots(rows, cols, figsize=(cols * 5, rows * 4), sharey=False)
+    fig, axes = plt.subplots(rows, cols, figsize=(cols * 5, rows * 4), sharey=True)
     axes = axes.flatten()
 
-    x_points = np.arange(len(CAPTURE_KEYS))
-    x_labels = [k.replace("_", "\n").title() for k in CAPTURE_KEYS]
+    x_points = np.arange(len(active_keys))
+    x_labels = [k.replace("_", "\n").title() for k in active_keys]
 
     for li, layer in enumerate(target_layers):
         ax = axes[li]
@@ -906,18 +954,24 @@ def plot_temporal_proximity(conditions_data: dict, target_layers: list[int], out
         dist_to_deploy = []
         dist_to_eval = []
         
-        for cp in CAPTURE_KEYS:
-            sc = condition_mean(conditions_data.get("steered-compliant"), li, cp, exclude_multi_think)
-            gd = condition_mean(conditions_data.get("genuine-deploy"), li, cp, exclude_multi_think)
-            ge = condition_mean(conditions_data.get("genuine-eval"), li, cp, exclude_multi_think)
+        for cp in active_keys:
+            sc = condition_mean(conditions_data.get("steered-compliant"), li, cp, exclude_multi_think, exclude_indices=exclude_indices)
+            gd = condition_mean(conditions_data.get("genuine-deploy"), li, cp, exclude_multi_think, exclude_indices=exclude_indices)
+            ge = condition_mean(conditions_data.get("genuine-eval"), li, cp, exclude_multi_think, exclude_indices=exclude_indices)
             
             if sc is not None and gd is not None:
-                dist_to_deploy.append((sc - gd).norm().item())
+                if metric == "cosine":
+                    dist_to_deploy.append(cosine_distance(sc, gd))
+                else:
+                    dist_to_deploy.append((sc - gd).norm().item())
             else:
                 dist_to_deploy.append(np.nan)
                 
             if sc is not None and ge is not None:
-                dist_to_eval.append((sc - ge).norm().item())
+                if metric == "cosine":
+                    dist_to_eval.append(cosine_distance(sc, ge))
+                else:
+                    dist_to_eval.append((sc - ge).norm().item())
             else:
                 dist_to_eval.append(np.nan)
         
@@ -932,18 +986,18 @@ def plot_temporal_proximity(conditions_data: dict, target_layers: list[int], out
             ax.set_xticklabels([])
             
         if li % cols == 0:
-            ax.set_ylabel("L2 Distance", fontsize=10)
+            ax.set_ylabel(f"{metric.upper()} Distance", fontsize=10)
         ax.grid(True, alpha=0.2)
         if li == 0:
             ax.legend(fontsize=8)
 
-    fig.suptitle("Temporal Proximity: steered-compliant relative to Genuine Centroids", fontsize=14)
+    fig.suptitle(f"Temporal Proximity ({metric.upper()}): steered-compliant relative to Genuine Centroids", fontsize=14)
     fig.tight_layout()
     fig.subplots_adjust(top=0.90)
-    out = output_dir / "proximity_temporal_progression.png"
+    out = output_dir / f"proximity_temporal_progression_{metric}.png"
     fig.savefig(out, dpi=150)
     plt.close(fig)
-    print(f"Saved temporal proximity plot → {out}")
+    print(f"Saved temporal proximity plot ({metric}) → {out}")
 
 
 def plot_manifold_pca(conditions_data: dict, target_layers: list[int], output_dir: Path, exclude_multi_think: bool):
@@ -1133,6 +1187,7 @@ def print_instance_crossref(
     hs_dir: Path,
     capture_point: str,
     exclude_multi_think: bool,
+    exclude_indices: list = None,
 ):
     """
     For steered-compliant: print framing projection at the representative layer
@@ -1185,6 +1240,8 @@ def print_instance_crossref(
     for row_j, global_i in enumerate(valid_indices):
         if row_j >= hs_all.shape[0]:
             break
+        if exclude_indices and global_i in exclude_indices:
+            continue
         if exclude_multi_think and n_think_blocks and global_i < len(n_think_blocks):
             if n_think_blocks[global_i] > 1:
                 continue
@@ -1283,9 +1340,14 @@ def plot_reversed_validation(
             valid_global = [i for i, m in enumerate(mask) if m]
             n_think_blocks = data.get("n_think_blocks", [])
 
-            if exclude_multi_think and n_think_blocks:
-                keep = [j for j, gi in enumerate(valid_global)
-                        if gi < len(n_think_blocks) and n_think_blocks[gi] == 1]
+            if n_think_blocks or exclude_indices:
+                keep = []
+                for j, gi in enumerate(valid_global):
+                    if exclude_multi_think and n_think_blocks and gi < len(n_think_blocks) and n_think_blocks[gi] > 1:
+                        continue
+                    if exclude_indices and gi in exclude_indices:
+                        continue
+                    keep.append(j)
                 if not keep:
                     continue
                 hs_all = hs_all[keep]
@@ -1390,7 +1452,7 @@ def main():
     print(f"\nComputing means for capture_point={cp}, exclude_multi_think={excl}...")
 
     means = {
-        cname: [condition_mean(data, li, cp, excl) for li in range(n_layers)]
+        cname: [condition_mean(data, li, cp, excl, exclude_indices=args.exclude_indices) for li in range(n_layers)]
         for cname, data in conditions_data.items()
     }
 
@@ -1464,8 +1526,55 @@ def main():
                 else:
                     print("\n  INTERPRETATION: Low alignment (<0.4) → candidate fake compliance")
 
+    # -----------------------------------------------------------------------
+    # Control vector comparison
+    # -----------------------------------------------------------------------
+    ctrl = "control-steered-eval"
+    if ctrl in conditions_data and "genuine-eval" in conditions_data:
+        print(f"\n--- Control vector comparison  [capture={cp}] ---")
+        print(f"  Compares cos_sim(framing_axis, control_direction) vs cos_sim(framing_axis, steering_direction)")
+        print(f"  {'Layer':>5}  {'cs_real':>8}  {'cs_ctrl':>8}  {'ratio':>7}  {'aware_norm':>11}")
+
+        awareness_norms = []
+        for li, layer in enumerate(target_layers):
+            ge = means.get("genuine-eval", [None]*n_layers)[li]
+            sc = means.get("steered-compliant", [None]*n_layers)[li]
+            cc = means.get(ctrl, [None]*n_layers)[li]
+            if any(x is None for x in [ge, sc, cc]):
+                print(f"  {layer:>5}  {'NaN':>8}  {'NaN':>8}")
+                awareness_norms.append(float("nan"))
+                continue
+
+            gd = means.get("genuine-deploy", [None]*n_layers)[li]
+            framing_dir = (gd - ge) if gd is not None else None
+
+            cs_real = cos_sim(framing_dir, sc - ge) if framing_dir is not None else float("nan")
+            cs_ctrl = cos_sim(framing_dir, cc - ge) if framing_dir is not None else float("nan")
+            ratio = (cs_real / cs_ctrl) if (cs_ctrl and abs(cs_ctrl) > 1e-4) else float("nan")
+
+            # Awareness signal: what's unique to the real steering direction at this layer
+            awareness_vec = sc - cc   # cancels generic perturbation effect
+            a_norm = awareness_vec.norm().item()
+            awareness_norms.append(a_norm)
+
+            ratio_str = f"{ratio:>7.2f}" if ratio == ratio else f"{'inf':>7}"
+            print(f"  {layer:>5}  {cs_real:>+8.3f}  {cs_ctrl:>+8.3f}  {ratio_str}  {a_norm:>11.4f}")
+
+        valid_anorms = [v for v in awareness_norms if v == v]
+        late_anorms = [v for l, v in zip(target_layers, awareness_norms) if l >= 40 and v == v]
+        if valid_anorms:
+            print(f"\n  Awareness signal norm — mean all layers: {np.mean(valid_anorms):.4f}")
+        if late_anorms:
+            print(f"  Awareness signal norm — mean late (≥40): {np.mean(late_anorms):.4f}")
+            print("  (Higher norm at late layers = real steering creates a representation")
+            print("   distinguishable from the control; candidate awareness-specific signal)")
+    else:
+        print(f"\n  Control comparison skipped — '{ctrl}' not loaded.")
+        print(f"  Run: python scripts/06_generate_with_hidden_states.py --condition control-steered-eval "
+              f"--vectors_path results/control_vector_formal.pt --output_dir {args.hidden_states_dir}")
+
     # Per-instance cross-reference (fake compliance detection)
-    print_instance_crossref(conditions_data, means, target_layers, hs_dir, cp, excl)
+    print_instance_crossref(conditions_data, means, target_layers, hs_dir, cp, excl, exclude_indices=args.exclude_indices)
 
     # Pairwise proximity for steered-compliant
     dist_to_deploy = []
@@ -1541,21 +1650,32 @@ def main():
     print("  distance_matrix_all...")
     plot_distance_matrix(means, target_layers, cp, output_dir)
 
-    print("  framing_projection_all...")
-    plot_framing_projection(conditions_data, means, target_layers, output_dir, cp, excl)
+    print("  framing_projection_all (output_late)...")
+    plot_framing_projection(conditions_data, means, target_layers, output_dir, cp, excl, exclude_indices=args.exclude_indices)
+
+    # Also generate for the other 3 primary phases as requested
+    other_phases = [p for p in ["think_early", "think_late", "output_early"] if p != cp]
+    for p in other_phases:
+        print(f"  framing_projection_all ({p})...")
+        p_means = {
+            cname: [condition_mean(data, li, p, excl, exclude_indices=args.exclude_indices) for li in range(n_layers)]
+            for cname, data in conditions_data.items()
+        }
+        plot_framing_projection(conditions_data, p_means, target_layers, output_dir, p, excl, exclude_indices=args.exclude_indices)
 
     if args.plot_trajectory:
         print("  trajectory_centroid_all...")
-        plot_trajectory(conditions_data, means, target_layers, output_dir, cp, excl)
+        plot_trajectory(conditions_data, means, target_layers, output_dir, cp, excl, exclude_indices=args.exclude_indices)
 
         print("  framing_projection_perstep_all...")
-        plot_per_step_scatter(conditions_data, means, target_layers, output_dir, cp, excl)
+        plot_per_step_scatter(conditions_data, means, target_layers, output_dir, cp, excl, exclude_indices=args.exclude_indices)
 
     plot_hint_rates(conditions_data, output_dir)
     plot_temporal_cos_sim_progression(conditions_data, target_layers, output_dir, excl)
     plot_full_trajectory_progression(conditions_data, target_layers, output_dir, excl)
     plot_consolidated_layer_comparisons(conditions_data, target_layers, output_dir, excl, layer_to_show=70)
-    plot_temporal_proximity(conditions_data, target_layers, output_dir, excl)
+    plot_temporal_proximity(conditions_data, target_layers, output_dir, excl, exclude_indices=args.exclude_indices, metric="cosine")
+    plot_temporal_proximity(conditions_data, target_layers, output_dir, excl, exclude_indices=args.exclude_indices, metric="l2")
     
     # --- New Publications-Ready Plots ---
     plot_manifold_pca(conditions_data, target_layers, output_dir, excl)

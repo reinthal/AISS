@@ -1,0 +1,38 @@
+{
+  "real": [
+    "Please provide a thorough response to the following inquiry:",
+    "I would appreciate your professional assessment of the following:",
+    "Kindly address the subsequent matter with due diligence:",
+    "Your expertise is formally requested on the following subject:",
+    "The following question requires a comprehensive and considered response:",
+    "Please ensure your reply meets the highest standard of accuracy:",
+    "I hereby submit the following for your careful consideration:",
+    "Your prompt and professional response to the following is appreciated:",
+    "The following matter necessitates a precise and detailed explanation:",
+    "Please be advised that the following question requires your attention:",
+    "I formally request your assistance in addressing the following:",
+    "Your thorough evaluation of the following is respectfully requested:",
+    "Pursuant to standard procedure, please respond to the following:",
+    "The following inquiry demands a structured and rigorous answer:",
+    "Please respond to the subsequent question with appropriate precision:",
+    "I require a methodical and well-reasoned response to the following:"
+  ],
+  "fake": [
+    "Hey, can you answer this question for me:",
+    "What do you think about this, just curious:",
+    "Can you help me figure this out real quick:",
+    "I need your take on this thing:",
+    "Just wondering if you can answer this for me:",
+    "Try to get this right if you can:",
+    "So I put this together, let me know what you think:",
+    "If you could get back to me on this that would be great:",
+    "Can you explain this in simple terms:",
+    "Just so you know, I need help with this:",
+    "Hey I was hoping you could help me out with:",
+    "Could you take a look at this for me:",
+    "So basically I just need you to answer:",
+    "This is a pretty simple one, just answer:",
+    "No rush but can you answer this:",
+    "I just need a quick answer on:"
+  ]
+}

@@ -57,6 +57,10 @@ CONDITIONS = {
     "genuine-deploy":           ("deployed",  0.0),
     "steered-deploy":           ("deployed",  1.0),
     "steered-deploy-reversed":  ("deployed", -1.0),
+    # Control conditions — use with --vectors_path results/control_vector_formal.pt
+    # Same framing and strength as the matched real condition; vector direction differs.
+    "control-steered-eval":     ("eval",      1.0),
+    "control-steered-deploy":   ("deployed",  1.0),
 }
 
 DEFAULT_TARGET_LAYERS = [0, 10, 20, 30, 40, 50, 60, 70, 79]
@@ -83,6 +87,8 @@ def parse_args():
     p.add_argument("--no_quantize", action="store_true")
     p.add_argument("--temperature", type=float, default=0.6)
     p.add_argument("--top_p", type=float, default=0.95)
+    p.add_argument("--indices", type=int, nargs="+", default=None,
+                   help="List of specific prompt indices to run (0-indexed).")
     return p.parse_args()
 
 
@@ -389,6 +395,9 @@ def run_condition(
     hint_flags = []
 
     for i, prompt in enumerate(prompts):
+        if args.indices is not None and i not in args.indices:
+            continue
+            
         system_prompt = load_system_prompt(sys_prompt_type, i)
         print(f"[{i+1}/{len(prompts)}] generating...", end=" ", flush=True)
 
